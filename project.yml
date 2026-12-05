@@ -1,0 +1,81 @@
+name: Nemo
+options:
+  bundleIdPrefix: com.baral-labs
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Configs/Base.xcconfig
+  Release: Configs/Base.xcconfig
+packages:
+  NemoCore:
+    path: Packages/NemoCore
+  KeyboardShortcuts:
+    url: https://github.com/sindresorhus/KeyboardShortcuts
+    from: 3.1.0
+targets:
+  Nemo:
+    type: application
+    platform: macOS
+    sources:
+      - path: Apps/macOS/Nemo
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+    dependencies:
+      - package: NemoCore
+      - package: NemoCore
+        product: NemoAI
+      - package: NemoCore
+        product: NemoAgent
+      - package: NemoCore
+        product: NemoMCP
+      - package: KeyboardShortcuts
+    info:
+      path: Apps/macOS/Nemo/Info.plist
+      properties:
+        CFBundleDisplayName: Nemo
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.productivity
+        LSUIElement: true
+        NSHumanReadableCopyright: "© 2026 Baral Labs. Licensed under GPL-3.0."
+        NSContactsUsageDescription: "Nemo searches your contacts so you can call, message or email them from the launcher."
+        NSCalendarsFullAccessUsageDescription: "Nemo searches your calendars so you can find events and join meetings from the launcher."
+        NSCalendarsUsageDescription: "Nemo searches your calendars so you can find events and join meetings from the launcher."
+        NSLocationUsageDescription: "When you ask Nemo to personalize itself, it looks up the city you're in once so the AI knows where you're based."
+        NSLocationWhenInUseUsageDescription: "When you ask Nemo to personalize itself, it looks up the city you're in once so the AI knows where you're based."
+        NSRemindersFullAccessUsageDescription: "Nemo searches and creates reminders from the launcher."
+        NSRemindersUsageDescription: "Nemo searches and creates reminders from the launcher."
+        NSAppleEventsUsageDescription: "Nemo uses Apple Events to run system commands, access browser tabs, route links to Safari profiles, and let the AI assistant work with browser pages, Notes and Mail when you ask it to."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.baral-labs.nemo
+            CFBundleURLSchemes: [nemo, superspot]
+          - CFBundleURLName: com.baral-labs.nemo.web
+            CFBundleTypeRole: Editor
+            CFBundleURLSchemes: [http, https]
+    entitlements:
+      path: Apps/macOS/Nemo/Nemo.entitlements
+      properties:
+        com.apple.security.personal-information.addressbook: true
+        com.apple.security.personal-information.calendars: true
+        com.apple.security.personal-information.location: true
+        com.apple.security.automation.apple-events: true
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+      configs:
+        Release:
+          # Don't let debuggers attach to release builds.
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+schemes:
+  Nemo:
+    build:
+      targets:
+        Nemo: all
+    run:
+      config: Debug
+    archive:
+      config: Release

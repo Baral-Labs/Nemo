@@ -1,0 +1,24 @@
+node_modules/
+dist/
+out/
+.DS_Store
+*.log
+
+
+
+# Downloaded extension bundles at the repo root only; Extensions/ source folders must stay tracked.
+/extensions/
+
+**/.build/*
+.gstack/
+**/AeroSpace-main/**
+# Native (Xcode / SwiftPM)
+Nemo.xcodeproj/
+Apps/macOS/Nemo/Info.plist
+Configs/Local.xcconfig
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.swiftpm/
+
