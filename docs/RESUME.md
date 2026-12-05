@@ -136,7 +136,7 @@ macOS asks the first time a feature needs each one. **Settings › Permissions**
 - Shell edits: heredocs and Python are safer than long one-liners when the shell is fish.
 - The UI can't be driven from a script, because System Events needs Accessibility permission. Test UI by hand.
 
-## Conventions (also in `CLAUDE.md`)
+## Conventions
 
 - Native first (SwiftUI + AppKit, Spotlight, EventKit, Contacts, Keychain). No voice features. No telemetry. Secrets only in the Keychain.
 - Don't use "Raycast" in branding. "Raycast-compatible" is fine.
