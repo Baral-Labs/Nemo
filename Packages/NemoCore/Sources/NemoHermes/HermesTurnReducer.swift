@@ -3,13 +3,17 @@ import Foundation
 /// A presentation-independent transcript. Raw request data is retained for a future UI.
 public struct HermesTranscriptEvent: Identifiable, Equatable, Sendable {
     public struct Tool: Equatable, Sendable {
-        // The live tool.complete event does not report success or failure in Hermex.
+        // Older gateways do not report success or failure on tool.complete.
         public enum State: Equatable, Sendable { case running, completed, succeeded, failed }
         public var toolID: String?
         public var name: String?
         public var arguments: HermesJSON
         public var output: HermesJSON
         public var state: State
+
+        public init(toolID: String?, name: String?, arguments: HermesJSON, output: HermesJSON, state: State) {
+            self.toolID = toolID; self.name = name; self.arguments = arguments; self.output = output; self.state = state
+        }
 
         public var argumentsSummary: String? { Self.summary(arguments) }
         public var outputSummary: String? { Self.summary(output) }
@@ -48,6 +52,12 @@ public struct HermesTranscriptEvent: Identifiable, Equatable, Sendable {
 
     public let id: String
     public var kind: Kind
+    public var startedAt: Date? = nil
+    public var endedAt: Date? = nil
+
+    public init(id: String, kind: Kind, startedAt: Date? = nil, endedAt: Date? = nil) {
+        self.id = id; self.kind = kind; self.startedAt = startedAt; self.endedAt = endedAt
+    }
 }
 
 public struct HermesUsage: Equatable, Sendable {
@@ -59,9 +69,27 @@ public struct HermesUsage: Equatable, Sendable {
 
 /// Folds one runtime's event stream. A new replay epoch requires a new reducer.
 public struct HermesTurnReducer: Sendable {
+    public struct PersistedTurn: Sendable {
+        public let rowIDs: Set<Int>
+        public let eventIDs: Set<String>
+    }
     public private(set) var items: [HermesTranscriptEvent] = []
+    public private(set) var persistedTurns: [PersistedTurn] = []
     public private(set) var usage: HermesUsage?
+    public private(set) var isRunning = false
+    public private(set) var title: String?
+    public private(set) var model: String?
+    public private(set) var provider: String?
+    public private(set) var cwd: String?
+    public private(set) var terminalBackend: String?
+    public private(set) var reasoningEffort: String?
+    public private(set) var reasoningEffortWire: String?
+    public private(set) var turnStartedAt: Date?
+    public private(set) var sessionUpdate: HermesJSON?
+    public private(set) var reasoningAvailable = false
+    public private(set) var generatingTool = false
     public let sessionID: String
+    public let storedSessionID: String?
     private var seenSequences: Set<Int> = []
     private var seenRequests: Set<String> = []
     private var nextID = 0
@@ -70,8 +98,12 @@ public struct HermesTurnReducer: Sendable {
     private var reasoningIndex: Int?
     private var errorEndedTurn = false
     private var currentTurnStart: Int?
+    private var hostRunning: Bool?
+    private var awaitingStart = false
 
-    public init(sessionID: String) { self.sessionID = sessionID }
+    public init(sessionID: String, storedSessionID: String? = nil) {
+        self.sessionID = sessionID; self.storedSessionID = storedSessionID
+    }
 
     /// The gateway's message.start carries no user text. Record an outgoing prompt once,
     /// before dispatch, so even an uncertain write is never silently sent a second time.
@@ -81,12 +113,25 @@ public struct HermesTurnReducer: Sendable {
         breakStreams()
     }
 
+    public mutating func markSubmitted() { awaitingStart = true; isRunning = true }
+
+    /// Only a definite rejection can undo the optimistic running state.
+    public mutating func rejectSubmission() {
+        guard awaitingStart else { return }
+        awaitingStart = false
+        isRunning = hostRunning == true
+    }
+
     public mutating func apply(_ frame: HermesJSON) {
         guard frame["session_id"].text == sessionID else { return }
         guard let seq = frame["seq"].integer, seq > 0, seenSequences.insert(seq).inserted else { return }
         let payload = frame["payload"]
         switch frame["type"].text {
         case "message.start":
+            awaitingStart = false
+            isRunning = true
+            generatingTool = false
+            reasoningAvailable = false
             finishStreaming()
             assistantIndexes = []
             breakStreams()
@@ -95,7 +140,7 @@ public struct HermesTurnReducer: Sendable {
         case "message.delta":
             guard let text = payload["text"].text, !text.isEmpty else { return }
             if currentTurnStart == nil { currentTurnStart = items.count }
-            reasoningIndex = nil
+            if reasoningIndex != nil { breakStreams() }
             if let index = streamIndex, case .assistant(let old, _) = items[index].kind {
                 items[index].kind = .assistant(old + text, streaming: true)
             } else {
@@ -119,8 +164,15 @@ public struct HermesTurnReducer: Sendable {
             } else {
                 reasoningIndex = items.count
                 append(.reasoning(text))
+                items[items.count - 1].startedAt = Date()
             }
+        case "reasoning.available":
+            // This notification may repeat the final answer, not reasoning text.
+            reasoningAvailable = true
+        case "tool.generating":
+            generatingTool = true
         case "tool.start":
+            generatingTool = false
             if currentTurnStart == nil { currentTurnStart = items.count }
             breakStreams()
             append(.tool(.init(toolID: payload["tool_id"].text, name: payload["name"].text,
@@ -138,11 +190,12 @@ public struct HermesTurnReducer: Sendable {
                 tool.name = name ?? tool.name
                 if payload["args"] != .null { tool.arguments = payload["args"] }
                 tool.output = payload["result"]
-                tool.state = .completed
+                tool.state = payload["is_error"].flag.map { $0 ? .failed : .succeeded } ?? .completed
                 items[index].kind = .tool(tool)
             } else {
                 append(.tool(.init(toolID: id, name: name, arguments: payload["args"],
-                                   output: payload["result"], state: .completed)))
+                                   output: payload["result"],
+                                   state: payload["is_error"].flag.map { $0 ? .failed : .succeeded } ?? .completed)))
             }
         case "approval.request", "clarify.request":
             guard let id = payload["prompt_id"].text, !id.isEmpty else { return }
@@ -158,10 +211,22 @@ public struct HermesTurnReducer: Sendable {
             settleRequest(id: id, approval: frame["type"].text == "approval.settled")
         case "session.usage":
             updateUsage(payload["usage"])
+        case "session.title":
+            if let key = payload["session_id"].text, let storedSessionID, key != storedSessionID { return }
+            if let value = payload["title"].text, !value.isEmpty { title = value }
+        case "session.updated":
+            // Only the fields used for deferred control updates; never interpret unknown data.
+            let keys = ["operation", "status", "confirm", "confirm_message", "payload", "effort"]
+            sessionUpdate = .object(Dictionary(uniqueKeysWithValues: keys.compactMap { key in
+                payload[key] == .null ? nil : (key, payload[key])
+            }))
+        case "session.info":
+            updateInfo(payload)
         case "message.complete":
             // Withdrawn queued admissions have no execution generation and are not turns.
             if frame["admission_id"].text != nil, frame["execution_generation"] == .null { return }
             let status = payload["status"].text
+            awaitingStart = false
             if let text = payload["text"].text, !text.isEmpty,
                status != "error" || payload["partial"].flag == true {
                 if assistantIndexes.isEmpty {
@@ -171,16 +236,34 @@ public struct HermesTurnReducer: Sendable {
                 }
             }
             finishStreaming()
+            isRunning = hostRunning == true
+            generatingTool = false
             updateUsage(payload["usage"])
             let ending: HermesTranscriptEvent.Ending = status == "interrupted" ? .interrupted
                 : status == "error" ? .error(nil) : .finished
             if !errorEndedTurn { append(.turn(ending)) }
+            let receipt = payload["persisted_turn"]
+            if receipt["complete"].flag == true, let start = currentTurnStart {
+                var ids = Set((receipt["row_ids"].list ?? []).compactMap(\.integer))
+                if let id = receipt["user_row_id"].integer { ids.insert(id) }
+                if let id = receipt["final_assistant_row_id"].integer { ids.insert(id) }
+                if !ids.isEmpty {
+                    // End markers are not part of persisted history and remain visible.
+                    let events = items[start...].filter {
+                        if case .turn = $0.kind { return false }; return true
+                    }
+                    persistedTurns.append(.init(rowIDs: ids, eventIDs: Set(events.map(\.id))))
+                }
+            }
             assistantIndexes = []
             breakStreams()
             errorEndedTurn = false
             currentTurnStart = nil
         case "error":
+            awaitingStart = false
             finishStreaming()
+            isRunning = hostRunning == true
+            generatingTool = false
             if !errorEndedTurn { append(.turn(.error(payload["message"].text))) }
             errorEndedTurn = true
             breakStreams()
@@ -191,6 +274,8 @@ public struct HermesTurnReducer: Sendable {
     /// On a replay reset, a Dashboard snapshot may contain the current user and
     /// assistant text. Never append its assistant text over replayed deltas.
     public mutating func restoreInFlight(from snapshot: HermesJSON) {
+        updateInfo(snapshot["info"])
+        if let running = snapshot["running"].flag { isRunning = running }
         guard (snapshot["running"].flag ?? snapshot["info"]["running"].flag) == true else { return }
         let inflight = snapshot["inflight"]
         if let text = inflight["user"].text, !text.isEmpty {
@@ -250,7 +335,30 @@ public struct HermesTurnReducer: Sendable {
         items.append(.init(id: "\(nextID)", kind: kind))
     }
 
-    private mutating func breakStreams() { streamIndex = nil; reasoningIndex = nil }
+    private mutating func breakStreams() {
+        if let index = reasoningIndex, items[index].endedAt == nil { items[index].endedAt = Date() }
+        streamIndex = nil; reasoningIndex = nil
+    }
+
+    private mutating func updateInfo(_ info: HermesJSON) {
+        if let value = info["running"].flag {
+            hostRunning = value
+            if value { awaitingStart = false }
+            if value || !awaitingStart { isRunning = value }
+            if !value { finishStreaming(); breakStreams(); generatingTool = false; turnStartedAt = nil }
+        }
+        if info["running"].flag != false, case .number(let stamp) = info["turn_started_at"], stamp.isFinite, stamp > 0 {
+            turnStartedAt = Date(timeIntervalSince1970: stamp)
+        }
+        if let value = info["title"].text, !value.isEmpty { title = value }
+        if let value = info["model"].text, !value.isEmpty { model = value }
+        if let value = info["provider"].text, !value.isEmpty { provider = value }
+        if let value = info["cwd"].text, !value.isEmpty { cwd = value }
+        if let value = info["terminal_backend"].text, !value.isEmpty { terminalBackend = value }
+        if let value = info["reasoning_effort"].text, !value.isEmpty { reasoningEffort = value }
+        if let value = info["reasoning_effort_wire"].text { reasoningEffortWire = value }
+        updateUsage(info["usage"])
+    }
 
     private mutating func finishStreaming() {
         for index in assistantIndexes {

@@ -3,6 +3,95 @@ import Testing
 import NemoHermes
 
 @Suite struct HermesTurnReducerTests {
+    private func event(_ seq: Int, _ type: String, _ payload: HermesJSON) -> HermesJSON {
+        .object(["session_id": .string("runtime"), "seq": .number(Double(seq)),
+                 "type": .string(type), "payload": payload])
+    }
+
+    @Test func reasoningAvailableDoesNotDuplicateAnswer() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "reasoning.available", .object(["text": .string("answer")])) )
+        #expect(reducer.reasoningAvailable && reducer.items.isEmpty)
+    }
+
+    @Test func toolGeneratingIsTransient() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "tool.generating", .object([:])))
+        #expect(reducer.generatingTool)
+        reducer.apply(event(2, "tool.start", .object(["name": .string("shell")])))
+        #expect(!reducer.generatingTool)
+    }
+
+    @Test func sessionTitle() {
+        var reducer = HermesTurnReducer(sessionID: "runtime", storedSessionID: "stored")
+        reducer.apply(event(1, "session.title", .object(["title": .string("Hello"), "unknown": .bool(true)])))
+        reducer.apply(event(2, "session.title", .object(["title": .string("")])))
+        reducer.apply(event(3, "session.title", .object(["session_id": .string("other"), "title": .string("Wrong")])))
+        #expect(reducer.title == "Hello")
+    }
+
+    @Test func sessionUpdatedKeepsOnlyKnownFields() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "session.updated", .object(["operation": .string("reasoning"),
+            "effort": .string("high"), "unknown": .string("ignored")])))
+        #expect(reducer.sessionUpdate?["operation"].text == "reasoning")
+        #expect(reducer.sessionUpdate?["effort"].text == "high")
+        #expect(reducer.sessionUpdate?["unknown"] == .null)
+    }
+
+    @Test func sessionInfoUpdatesAndSettlesTurn() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "session.info", .object(["running": .bool(true), "model": .string("model"),
+            "provider": .string("provider"), "cwd": .string("/work"), "title": .string("Title"),
+            "reasoning_effort": .string("high"), "reasoning_effort_wire": .string("wire-high"),
+            "terminal_backend": .string("local"), "turn_started_at": .number(100), "unknown": .number(9)])))
+        #expect(reducer.isRunning && reducer.model == "model" && reducer.provider == "provider")
+        #expect(reducer.cwd == "/work" && reducer.title == "Title" && reducer.reasoningEffort == "high")
+        #expect(reducer.terminalBackend == "local" && reducer.reasoningEffortWire == "wire-high")
+        #expect(reducer.turnStartedAt == Date(timeIntervalSince1970: 100))
+        reducer.apply(event(2, "reasoning.delta", .object(["text": .string("think")])))
+        reducer.apply(event(3, "session.info", .object(["running": .bool(false)])))
+        #expect(!reducer.isRunning && reducer.items[0].endedAt != nil && reducer.turnStartedAt == nil)
+    }
+
+    @Test func completionWaitsForHostIdleAndTracksPersistedRows() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "session.info", .object(["running": .bool(true)])))
+        reducer.apply(event(2, "message.start", .object([:])))
+        reducer.apply(event(3, "message.delta", .object(["text": .string("answer")])))
+        reducer.apply(event(4, "message.complete", .object(["text": .string("answer"),
+            "persisted_turn": .object(["complete": .bool(true), "user_row_id": .number(1),
+                                        "final_assistant_row_id": .number(2)])])))
+        #expect(reducer.isRunning)
+        #expect(reducer.persistedTurns.first?.rowIDs == [1, 2])
+        #expect(reducer.persistedTurns.first?.eventIDs == [reducer.items[0].id])
+        reducer.apply(event(5, "session.info", .object(["running": .bool(false)])))
+        #expect(!reducer.isRunning)
+    }
+
+    @Test func submittedTurnStaysRunningUntilStartedOrDefinitelyRejected() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.markSubmitted()
+        reducer.apply(event(1, "session.info", .object(["running": .bool(false)])))
+        #expect(reducer.isRunning)
+        reducer.rejectSubmission()
+        #expect(!reducer.isRunning)
+        reducer.markSubmitted()
+        reducer.apply(event(2, "message.start", .object([:])))
+        reducer.rejectSubmission()
+        #expect(reducer.isRunning)
+    }
+
+    @Test func toolCompletionUsesExplicitOutcomeWhenProvided() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "tool.start", .object(["tool_id": .string("one")])))
+        reducer.apply(event(2, "tool.complete", .object(["tool_id": .string("one"), "is_error": .bool(true)])))
+        reducer.apply(event(3, "tool.complete", .object(["tool_id": .string("two"), "is_error": .bool(false)])))
+        guard case .tool(let failed) = reducer.items[0].kind, case .tool(let success) = reducer.items[1].kind else {
+            Issue.record("Expected tools"); return
+        }
+        #expect(failed.state == .failed && success.state == .succeeded)
+    }
     private func fixture() throws -> [HermesJSON] {
         let url = try #require(Bundle.module.url(forResource: "turn-events", withExtension: "json"))
         return try JSONDecoder().decode([HermesJSON].self, from: Data(contentsOf: url))

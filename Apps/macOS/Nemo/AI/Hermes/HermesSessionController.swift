@@ -2,6 +2,11 @@ import Foundation
 import NemoHermes
 import Observation
 
+private enum HermesSessionActionError: LocalizedError {
+    case busy
+    var errorDescription: String? { "This session is still replying. Stop it before deleting it." }
+}
+
 /// A window-scoped remote session. Closing it retires the entire connection;
 /// it never owns or changes Nemo's local chat history.
 @MainActor @Observable
@@ -10,6 +15,7 @@ final class HermesSessionController {
 
     private(set) var state: State = .closed
     private(set) var sessions: [HermesJSON] = []
+    private(set) var projects: HermesJSON = .null
     private(set) var snapshot: HermesJSON?
     /// The server's history response is retained separately from the live replay.
     private(set) var history: HermesJSON?
@@ -17,7 +23,15 @@ final class HermesSessionController {
     private(set) var serverRequests: [HermesJSON] = []
     private(set) var lastError: Error?
     private(set) var reducer: HermesTurnReducer?
+    private(set) var initialInFlightUserID: String?
     var items: [HermesTranscriptEvent] { reducer?.items ?? [] }
+    var displayItems: [HermesTranscriptEvent] {
+        guard let rows = history?["messages"].list else { return items }
+        let rowIDs = Set(rows.compactMap { $0["id"].integer ?? $0["row_id"].integer })
+        let represented = initialReplayTurns.filter { $0.rowIDs.isSubset(of: rowIDs) }
+            .reduce(into: Set<String>()) { $0.formUnion($1.eventIDs) }
+        return items.filter { !represented.contains($0.id) }
+    }
     var usage: HermesUsage? { reducer?.usage }
 
     private let settings: HermesServerSettings
@@ -28,6 +42,10 @@ final class HermesSessionController {
     @ObservationIgnored private var sessionGateway: HermesGateway?
     @ObservationIgnored private var settingsObserver: UUID?
     private var generation = 0
+    private var initialReplayTurns: [HermesTurnReducer.PersistedTurn] = []
+    @ObservationIgnored private var listObservers: [ObjectIdentifier: (gateway: HermesGateway, id: UUID)] = [:]
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    private var refreshAgain = false
 
     init(settings: HermesServerSettings = .shared, connectionFactory: (() throws -> HermesConnection)? = nil) {
         self.settings = settings
@@ -38,37 +56,157 @@ final class HermesSessionController {
         observeSettings()
         let owner = generation
         let connection = try await connected(owner: owner)
-        let gateway = connection.gateway()
+        let profile = settings.configuration.defaultProfile
+        let gateway = connection.gateway(profile: connection.servesWebapp ? profile : nil)
+        observeList(gateway)
         try await gateway.connect()
         try check(owner)
-        // session.list in HermesCall is the special hidden Bot Chat lookup.
-        // The Dashboard's general session picker is paged through REST instead.
-        let profile = settings.configuration.defaultProfile
-        var rows: [HermesJSON] = []
-        while true {
-            let data = try await connection.data(.sessionList(profile: profile, offset: rows.count))
+        // session.list is the special hidden Bot Chat lookup; general sessions use REST.
+        var profiles = [profile]
+        do {
+            let reply = try await gateway.call(.profilesList)
+            for entry in reply["profiles"].list ?? [] {
+                if let name = entry["name"].text, !name.isEmpty, !profiles.contains(name) { profiles.append(name) }
+            }
+        } catch {
             try check(owner)
-            let result = try JSONDecoder().decode(HermesJSON.self, from: data)
-            guard let page = result["sessions"].list else { throw HermesError.unsupported }
-            rows.append(contentsOf: page)
-            if page.count < 100 { break }
+            guard gateway.state == .connected else { throw error }
+        }
+        var rows: [HermesJSON] = []
+        var projectRows: [HermesJSON] = []
+        for profile in profiles {
+            let profileGateway = connection.gateway(profile: connection.servesWebapp ? profile : nil)
+            observeList(profileGateway)
+            try await profileGateway.connect()
+            try check(owner)
+            var offset = 0
+            while true {
+                let data = try await connection.data(.sessionList(profile: profile, offset: offset))
+                try check(owner)
+                let result = try JSONDecoder().decode(HermesJSON.self, from: data)
+                guard let page = result["sessions"].list else { throw HermesError.unsupported }
+                rows.append(contentsOf: page.map { Self.tagProfile($0, profile: profile) })
+                offset += page.count
+                if page.count < 100 { break }
+            }
+            // Projects are optional on older gateways; workspace still groups those sessions.
+            do {
+                let tree = try await profileGateway.call(.projectsTree(profile: profile))
+                projectRows.append(contentsOf: (tree["projects"].list ?? []).map { Self.tagProfile($0, profile: profile) })
+            } catch {
+                try check(owner)
+                guard profileGateway.state == .connected else { throw error }
+            }
+            try check(owner)
         }
         sessions = rows
-        state = .connected
+        projects = .object(["projects": .array(projectRows)])
+        if session == nil { state = .connected; lastError = nil }
     }
 
-    func openSession(key: String) async throws {
+    var defaultProfile: String { settings.configuration.defaultProfile }
+
+    func refreshSessions() {
+        if refreshTask != nil { refreshAgain = true; return }
+        let owner = generation
+        refreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            repeat {
+                self.refreshAgain = false
+                do { try await self.listSessions() }
+                catch { if self.generation == owner { self.lastError = error } }
+            } while self.refreshAgain && self.generation == owner && !Task.isCancelled
+            if self.generation == owner { self.refreshTask = nil }
+        }
+    }
+
+    private func observeList(_ gateway: HermesGateway) {
+        let key = ObjectIdentifier(gateway)
+        guard listObservers[key] == nil else { return }
+        let id = gateway.observeEvents { [weak self] frame in
+            if frame["type"].text == "sessions.changed" { self?.refreshSessions() }
+        }
+        listObservers[key] = (gateway, id)
+    }
+
+    private static func tagProfile(_ row: HermesJSON, profile: String) -> HermesJSON {
+        guard var fields = row.fields else { return row }
+        fields["_nemo_profile"] = .string(profile)
+        return .object(fields)
+    }
+
+    private func removeListObservers() {
+        for observer in listObservers.values { observer.gateway.removeObserver(observer.id) }
+        listObservers.removeAll()
+    }
+
+    func newSession() async throws -> String {
+        observeSettings()
+        let owner = generation
+        let connection = try await connected(owner: owner)
+        let profile = settings.configuration.defaultProfile
+        let gateway = connection.gateway(profile: connection.servesWebapp ? profile : nil)
+        observeList(gateway)
+        try await gateway.connect()
+        try check(owner)
+        let reply = try await gateway.call(.sessionNew(profile: profile))
+        try check(owner)
+        guard let key = reply["stored_session_id"].text ?? reply["session_key"].text, !key.isEmpty else {
+            throw HermesError.unsupported
+        }
+        return key
+    }
+
+    func changeSession(key: String, profile: String, title: String?) async throws {
+        let owner = generation
+        let connection = try await connected(owner: owner)
+        let gateway = connection.gateway(profile: connection.servesWebapp ? profile : nil)
+        let temporary = HermesSession(gateway: gateway, profile: profile, storedKey: key, automaticReconnect: false)
+        defer { temporary.close() }
+        let recovery = try await temporary.reconnect()
+        try check(owner)
+        guard let runtime = temporary.runtimeID else { throw HermesError.stale }
+        if gateway.speaksCanonicalProtocol {
+            guard let revision = temporary.revision else { throw HermesError.unsupported }
+            let reply = try await temporary.call(.sessionMutate(profile: profile, runtime: runtime, revision: revision,
+                                                                generation: temporary.executionGeneration, title: title))
+            guard reply["operation"].text == (title == nil ? "delete" : "rename") else { throw HermesError.unsupported }
+        } else if let title {
+            _ = try await temporary.call(.sessionRename(runtime: runtime, title: title))
+        } else {
+            let running = recovery.snapshot["running"].flag ?? recovery.snapshot["info"]["running"].flag
+            let selected = session?.storedKey == key && session?.profile == profile
+            guard running != true, !(selected && reducer?.isRunning == true) else {
+                throw HermesSessionActionError.busy
+            }
+            // Legacy deletion requires closing this client's resumed runtime first.
+            _ = try await temporary.call(.sessionClose(runtime: runtime))
+            temporary.close()
+            if selected {
+                session?.close(); session = nil; sessionGateway = nil
+                state = .failed
+            }
+            _ = try await gateway.call(.sessionDelete(profile: profile, key: key))
+        }
+        try check(owner)
+    }
+
+    func openSession(key: String, profile requestedProfile: String? = nil) async throws {
         guard !key.isEmpty else { throw HermesError.invalidAddress }
         observeSettings()
         generation += 1
+        // Let an in-flight read finish; cancelling a gateway RPC retires its socket.
+        refreshTask = nil; refreshAgain = false
         let owner = generation
         session?.close()
         session = nil; sessionGateway = nil
         reducer = nil; snapshot = nil; history = nil; historyError = nil; serverRequests = []; lastError = nil
+        initialReplayTurns = []
+        initialInFlightUserID = nil
         state = .connecting
         do {
             let connection = try await connected(owner: owner)
-            let profile = settings.configuration.defaultProfile
+            let profile = requestedProfile ?? settings.configuration.defaultProfile
             let gateway = connection.gateway(profile: connection.servesWebapp ? profile : nil)
             let current = HermesSession(gateway: gateway, profile: profile, storedKey: key)
             session = current; sessionGateway = gateway
@@ -101,6 +239,7 @@ final class HermesSessionController {
             current.onRecovery = { [weak self, weak current] recovery in
                 guard let self, let current, self.session === current else { return }
                 self.apply(recovery, session: current)
+                if recovery.reset { self.adoptReplayBoundary(recovery) }
                 self.lastError = nil
                 self.state = .connected
             }
@@ -108,13 +247,20 @@ final class HermesSessionController {
             try check(owner)
             guard session === current else { throw HermesError.stale }
             apply(recovery, session: current)
+            adoptReplayBoundary(recovery)
             state = .connected
 
             // History and live events stay separate: a snapshot may overlap the replay.
             do {
-                let data = try await connection.data(.sessionMessages(key: key, profile: profile, offset: 0))
-                try check(owner)
-                history = try JSONDecoder().decode(HermesJSON.self, from: data)
+                var rows: [HermesJSON] = []
+                while true {
+                    let data = try await connection.data(.sessionMessages(key: key, profile: profile, offset: rows.count))
+                    try check(owner)
+                    let page = try JSONDecoder().decode(HermesJSON.self, from: data)
+                    guard let messages = page["messages"].list else { throw HermesError.unsupported }
+                    rows.insert(contentsOf: messages, at: 0)
+                    if messages.count < 100 { history = .object(["messages": .array(rows)]); break }
+                }
             } catch {
                 try check(owner)
                 historyError = error
@@ -132,7 +278,14 @@ final class HermesSessionController {
         let (session, runtime) = try activeSession()
         // Record before dispatch: an error can mean the server received the prompt.
         reducer?.appendUser(text)
-        return try await session.call(.promptSubmit(sessionID: runtime, text: text, fence: session.fence))
+        reducer?.markSubmitted()
+        do { return try await session.call(.promptSubmit(sessionID: runtime, text: text, fence: session.fence)) }
+        catch {
+            if self.session === session, error is HermesFenceRefusal || (error as? HermesError).map({
+                if case .rejected = $0 { return true }; return false
+            }) == true { reducer?.rejectSubmission() }
+            throw error
+        }
     }
 
     @discardableResult func stop() async throws -> HermesJSON {
@@ -142,6 +295,7 @@ final class HermesSessionController {
 
     @discardableResult func steer(_ text: String) async throws -> HermesJSON {
         let (session, runtime) = try activeSession()
+        reducer?.appendUser(text)
         return try await session.call(.sessionSteer(sessionID: runtime, text: text, fence: session.fence))
     }
 
@@ -202,10 +356,14 @@ final class HermesSessionController {
 
     func close() {
         generation += 1
+        refreshTask?.cancel(); refreshTask = nil; refreshAgain = false
+        removeListObservers()
         if let settingsObserver { settings.removeObserver(settingsObserver); self.settingsObserver = nil }
         session?.close(); session = nil; sessionGateway = nil
         connection?.retire(); connection = nil; connectionConfiguration = nil
-        sessions = []; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; lastError = nil
+        sessions = []; projects = .null; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; lastError = nil
+        initialReplayTurns = []
+        initialInFlightUserID = nil
         state = .closed
     }
 
@@ -217,6 +375,7 @@ final class HermesSessionController {
             return connection
         }
         session?.close(); session = nil; sessionGateway = nil
+        removeListObservers()
         connection?.retire()
         let connection = try connectionFactory()
         self.connection = connection
@@ -228,10 +387,21 @@ final class HermesSessionController {
 
     private func apply(_ recovery: HermesSession.Recovery, session: HermesSession) {
         guard let runtime = session.runtimeID else { return }
-        if recovery.reset || reducer?.sessionID != runtime { reducer = HermesTurnReducer(sessionID: runtime) }
+        if recovery.reset || reducer?.sessionID != runtime {
+            let key = recovery.snapshot["stored_session_id"].text ?? recovery.snapshot["session_key"].text ?? session.storedKey
+            reducer = HermesTurnReducer(sessionID: runtime, storedSessionID: key)
+        }
         snapshot = recovery.snapshot
         for event in recovery.replayedEvents + recovery.bufferedEvents { reducer?.apply(event) }
         if recovery.reset { reducer?.restoreInFlight(from: recovery.snapshot) }
+    }
+
+    private func adoptReplayBoundary(_ recovery: HermesSession.Recovery) {
+        initialReplayTurns = reducer?.persistedTurns ?? []
+        initialInFlightUserID = nil
+        if let text = recovery.snapshot["inflight"]["user"].text, !text.isEmpty {
+            initialInFlightUserID = items.last { $0.kind == .user(text) }?.id
+        }
     }
 
     private func activeSession() throws -> (HermesSession, String) {

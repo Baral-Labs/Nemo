@@ -80,6 +80,7 @@ final class MockHTTP: @unchecked Sendable {
             case "", "/": return ([client], MockReply(#"<script>window.__HERMES_SESSION_TOKEN__ = "page-secret"</script>"#))
             case "/api/auth/ws-ticket", "/api/webapp/socket-ticket": return ([client], MockReply(#"{"ticket":"ticket-fixture"}"#))
             case "/api/sessions": return ([client], MockReply(#"{"sessions":[{"id":"stored"}]}"#))
+            case "/api/sessions/stored/messages": return ([client], MockReply(#"{"messages":[]}"#))
             default: return ([client], MockReply("{}"))
             }
         }
@@ -122,6 +123,7 @@ actor ScriptedSocket: HermesSocket {
     private var closed = false
     private var frames: [HermesJSON] = []
     private var sentWaiters: [(String, CheckedContinuation<Void, Never>)] = []
+    private var countWaiters: [(String, Int, CheckedContinuation<Void, Never>)] = []
     private var cancellationWaiters: [CheckedContinuation<Void, Never>] = []
     private var receiveWaiters: [CheckedContinuation<Void, Never>] = []
     private var didReceive = false
@@ -130,6 +132,8 @@ actor ScriptedSocket: HermesSocket {
     var beforeReplay: [HermesJSON] = []
     var requireSnapshot = false
     var refusalMethod: String?
+    var profiles: [HermesJSON] = []
+    var projects: [String: [HermesJSON]] = [:]
     let sessionEpoch: String
 
     init(ready: Bool = true, canonical: Bool = true) {
@@ -144,10 +148,17 @@ actor ScriptedSocket: HermesSocket {
     }
     func setBeforeReplay(_ events: [HermesJSON]) { beforeReplay = events }
     func setRefusal(_ method: String) { refusalMethod = method }
+    func setProfiles(_ profiles: [HermesJSON], projects: [String: [HermesJSON]] = [:]) {
+        self.profiles = profiles; self.projects = projects
+    }
     func sent(_ method: String) -> [HermesJSON] { frames.filter { $0["method"].text == method } }
     func waitForSent(_ method: String) async {
         if frames.contains(where: { $0["method"].text == method }) { return }
         await withCheckedContinuation { sentWaiters.append((method, $0)) }
+    }
+    func waitForSent(_ method: String, count: Int) async {
+        if frames.filter({ $0["method"].text == method }).count >= count { return }
+        await withCheckedContinuation { countWaiters.append((method, count, $0)) }
     }
     func waitForCancellation() async {
         if closed { return }
@@ -188,6 +199,10 @@ actor ScriptedSocket: HermesSocket {
         let ready = sentWaiters.filter { $0.0 == method }
         sentWaiters.removeAll { $0.0 == method }
         for (_, continuation) in ready { continuation.resume() }
+        let count = frames.filter { $0["method"].text == method }.count
+        let countReady = countWaiters.filter { $0.0 == method && count >= $0.1 }
+        countWaiters.removeAll { $0.0 == method && count >= $0.1 }
+        for (_, _, continuation) in countReady { continuation.resume() }
         guard frame["id"].integer != nil else { return }
         if method == refusalMethod {
             try enqueue(.object(["id": frame["id"], "error": .object([
@@ -199,12 +214,18 @@ actor ScriptedSocket: HermesSocket {
         switch method {
         case "session.list":
             result = .object(["sessions": .array([.object(["id": .string("stored")])])])
+        case "profiles.list": result = .object(["profiles": .array(profiles)])
+        case "projects.tree": result = .object(["projects": .array(projects[frame["params"]["profile"].text ?? ""] ?? [])])
+        case "session.create":
+            result = .object(["session_id": .string("runtime"), "stored_session_id": .string("stored")])
+        case "session.mutate":
+            result = .object(["operation": frame["params"]["operation"]])
         case "approval.respond": result = .object(["resolved": .number(1), "status": .string("resolved")])
         case "request.answer": result = .object(["status": .string("ok")])
         case "session.resume":
             result = .object(["session_id": .string("runtime"), "stored_session_id": .string("stored"),
                               "replay_epoch": .string(sessionEpoch), "subscription_id": .string("sub"),
-                              "execution_generation": .number(3)])
+                              "execution_generation": .number(3), "revision": .number(7)])
         case "session.events.since":
             for event in beforeReplay { try emit(event) }
             beforeReplay = []

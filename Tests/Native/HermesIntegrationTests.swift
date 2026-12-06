@@ -59,7 +59,19 @@ import NemoHermes
         try await controller.listSessions()
         precondition(controller.sessions.count == 1)
         precondition(host.requests("/api/sessions").count == 1)
+        let created = try await controller.newSession()
+        precondition(created == "stored")
+        try await controller.changeSession(key: "stored", profile: "work", title: "Renamed")
+        try await controller.changeSession(key: "stored", profile: "work", title: nil)
+        let mutations = await socket.sent("session.mutate")
+        precondition(mutations.count == 2 && mutations[0]["params"]["operation"].text == "rename")
+        precondition(mutations[0]["params"]["payload"]["title"].text == "Renamed")
+        precondition(mutations[1]["params"]["expected_revision"].integer == 7)
+        precondition(mutations[1]["params"]["expected_generation"].integer == 3)
         try await controller.openSession(key: "stored")
+        let projectRequests = await socket.sent("projects.tree").count
+        try await socket.emit(.object(["type": .string("sessions.changed"), "payload": .object([:])]))
+        await socket.waitForSent("projects.tree", count: projectRequests + 1)
         precondition(controller.state == .connected && controller.snapshot != nil && controller.history != nil)
         _ = try await controller.send("Hello")
         try await socket.emit(.object(["session_id": .string("runtime"), "seq": .number(1),
@@ -91,6 +103,94 @@ import NemoHermes
         let sentPrompts = await socket.sent("prompt.submit")
         precondition(sentPrompts.count == 1)
 
+        sidebarAndScrollTests()
+        // Exercise the same lifecycle object used by the window delegate and mode picker.
+        let modeSocket = ScriptedSocket(), modeFactory = SocketFactory([modeSocket])
+        let modeConnection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        let modeGateway = modeConnection.gateway(options: .init(socketFactory: { modeFactory.make($0) }))
+        let modeRemote = HermesSessionController(settings: reloaded, connectionFactory: { modeConnection })
+        let coordinator = HermesChatCoordinator(remote: modeRemote)
+        let mode = HermesChatMode { coordinator.close() }
+        mode.select(.hermes)
+        try await modeRemote.listSessions()
+        mode.select(.local)
+        await modeSocket.waitForCancellation()
+        precondition(modeGateway.state == .closed && modeRemote.state == .closed && mode.mode == .local)
+
+        let closeSocket = ScriptedSocket(), closeFactory = SocketFactory([closeSocket])
+        let closeConnection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        let closeGateway = closeConnection.gateway(options: .init(socketFactory: { closeFactory.make($0) }))
+        let closeRemote = HermesSessionController(settings: reloaded, connectionFactory: { closeConnection })
+        let closeCoordinator = HermesChatCoordinator(remote: closeRemote)
+        let windowMode = HermesChatMode { closeCoordinator.close() }
+        windowMode.select(.hermes)
+        try await closeRemote.listSessions()
+        windowMode.close()
+        await closeSocket.waitForCancellation()
+        precondition(closeGateway.state == .closed && closeRemote.state == .closed && windowMode.mode == .local)
+
+        // A replayed turn is hidden only when every persisted row is in the HTTP history.
+        let historyHost = MockHTTP(.password)
+        historyHost.set("/api/sessions/stored/messages", MockReply(#"{"messages":[{"id":31,"role":"user","content":"Hi"},{"id":32,"role":"assistant","content":"Hello"}]}"#))
+        let replaySocket = ScriptedSocket(), replayFactory = SocketFactory([replaySocket])
+        let replayFrames: [HermesJSON] = [
+            .object(["session_id": .string("runtime"), "seq": .number(1), "type": .string("message.start"), "payload": .object([:])]),
+            .object(["session_id": .string("runtime"), "seq": .number(2), "type": .string("message.delta"), "payload": .object(["text": .string("Hello")])]),
+            .object(["session_id": .string("runtime"), "seq": .number(3), "type": .string("message.complete"),
+                "payload": .object(["text": .string("Hello"), "persisted_turn": .object([
+                    "complete": .bool(true), "user_row_id": .number(31), "final_assistant_row_id": .number(32)])])])
+        ]
+        await replaySocket.setReplay(latest: 3, events: replayFrames)
+        let replayConnection = try HermesConnection(address: historyHost.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        _ = replayConnection.gateway(options: .init(socketFactory: { replayFactory.make($0) }))
+        let replayRemote = HermesSessionController(settings: reloaded, connectionFactory: { replayConnection })
+        try await replayRemote.openSession(key: "stored")
+        precondition(replayRemote.items.contains { $0.kind == .assistant("Hello", streaming: false) })
+        precondition(!replayRemote.displayItems.contains { $0.kind == .assistant("Hello", streaming: false) })
+        precondition(HermesHistoryProjection.items(replayRemote.history, live: replayRemote.displayItems)
+            .filter { $0.kind == .assistant("Hello", streaming: false) }.count == 1)
+        replayRemote.close()
+        await replaySocket.waitForCancellation()
+
+        historyHost.set("/api/sessions/stored/messages", MockReply(#"{"messages":[{"id":31,"role":"user","content":"Hi"}]}"#))
+        let partialSocket = ScriptedSocket(), partialFactory = SocketFactory([partialSocket])
+        await partialSocket.setReplay(latest: 3, events: replayFrames)
+        let partialConnection = try HermesConnection(address: historyHost.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        _ = partialConnection.gateway(options: .init(socketFactory: { partialFactory.make($0) }))
+        let partialRemote = HermesSessionController(settings: reloaded, connectionFactory: { partialConnection })
+        try await partialRemote.openSession(key: "stored")
+        precondition(partialRemote.displayItems.contains { $0.kind == .assistant("Hello", streaming: false) })
+        partialRemote.close()
+        await partialSocket.waitForCancellation()
+
+        let multiSocket = ScriptedSocket(), multiFactory = SocketFactory([multiSocket])
+        let project: HermesJSON = .object(["id": .string("same-project"), "label": .string("Project"),
+                                           "sessionIds": .array([.string("stored")])])
+        await multiSocket.setProfiles([.object(["name": .string("work")]), .object(["name": .string("personal")])],
+                                      projects: ["work": [project], "personal": [project]])
+        let multiConnection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        _ = multiConnection.gateway(options: .init(socketFactory: { multiFactory.make($0) }))
+        let multi = HermesSessionController(settings: reloaded, connectionFactory: { multiConnection })
+        try await multi.listSessions()
+        let multiGroups = HermesSidebarModel.groups(rows: multi.sessions, projects: multi.projects, defaultProfile: "work", search: "")
+        precondition(Set(multiGroups.map(\.title)) == ["work · Project", "personal · Project"])
+        precondition(Set(multiGroups.flatMap(\.sessions).map(\.id)).count == 2)
+        try await multi.openSession(key: "stored", profile: "personal")
+        let resumes = await multiSocket.sent("session.resume")
+        precondition(resumes.last?["params"]["profile"].text == "personal")
+        multi.close()
+        await multiSocket.waitForCancellation()
+
         let legacySocket = ScriptedSocket(canonical: false), legacyFactory = SocketFactory([legacySocket])
         let legacyConnection = try HermesConnection(address: host.address,
             authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
@@ -110,6 +210,20 @@ import NemoHermes
         precondition(legacy.serverRequests.isEmpty)
         legacy.close()
         await legacySocket.waitForCancellation()
+
+        let legacyDeleteSocket = ScriptedSocket(canonical: false), legacyDeleteFactory = SocketFactory([legacyDeleteSocket])
+        let legacyDeleteConnection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        _ = legacyDeleteConnection.gateway(options: .init(socketFactory: { legacyDeleteFactory.make($0) }))
+        let legacyDelete = HermesSessionController(settings: reloaded, connectionFactory: { legacyDeleteConnection })
+        try await legacyDelete.openSession(key: "stored")
+        try await legacyDelete.changeSession(key: "stored", profile: "work", title: nil)
+        let legacyClosed = await legacyDeleteSocket.sent("session.close")
+        let legacyDeleted = await legacyDeleteSocket.sent("session.delete")
+        precondition(legacyClosed.count == 1 && legacyDeleted.first?["params"]["session_id"].text == "stored")
+        legacyDelete.close()
+        await legacyDeleteSocket.waitForCancellation()
 
         let openingSocket = ScriptedSocket(ready: false), openingFactory = SocketFactory([openingSocket])
         let openingConnection = try HermesConnection(address: host.address,
@@ -152,6 +266,46 @@ import NemoHermes
     private static func required<T>(_ value: T?) throws -> T {
         guard let value else { throw HermesError.unsupported }
         return value
+    }
+
+    private static func sidebarAndScrollTests() {
+        let rows: [HermesJSON] = [
+            .object(["id": .string("one"), "title": .string("Release notes"), "profile": .string("work"),
+                     "cwd": .string("/code/app"), "last_active": .number(10)]),
+            .object(["id": .string("two"), "title": .string("Tests"), "profile": .string("work"),
+                     "last_active": .number(20)]),
+            .object(["id": .string("three"), "title": .string("Dinner")])
+        ]
+        let projects: HermesJSON = .object(["projects": .array([
+            .object(["id": .string("p"), "label": .string("Product"), "_nemo_profile": .string("work"),
+                     "sessionIds": .array([.string("one")])])
+        ])])
+        let groups = HermesSidebarModel.groups(rows: rows, projects: projects, defaultProfile: "default", search: "")
+        precondition(Set(groups.map(\.title)) == Set(["work · Product", "work", "default"]))
+        precondition(HermesSidebarModel.groups(rows: rows, projects: projects, defaultProfile: "default", search: "PRODUCT")
+            .flatMap(\.sessions).map(\.key) == ["one"])
+        precondition(HermesSidebarModel.groups(rows: rows, projects: .null, defaultProfile: "default", search: "/code")
+            .first?.title == "app")
+        precondition(HermesSidebarModel.groups(rows: rows, projects: projects, defaultProfile: "default", search: "missing").isEmpty)
+        let sameFolderNames: [HermesJSON] = [
+            .object(["id": .string("a"), "cwd": .string("/one/app")]),
+            .object(["id": .string("b"), "cwd": .string("/two/app")])
+        ]
+        precondition(HermesSidebarModel.groups(rows: sameFolderNames, projects: .null, defaultProfile: "default", search: "").count == 2)
+        precondition(HermesScrollPolicy.following(current: true, distance: 400, userScrolled: false))
+        precondition(!HermesScrollPolicy.following(current: true, distance: 81, userScrolled: true))
+        precondition(!HermesScrollPolicy.following(current: false, distance: 10, userScrolled: false))
+        precondition(HermesScrollPolicy.following(current: false, distance: 80, userScrolled: true))
+
+        let history: HermesJSON = .object(["messages": .array([
+            .object(["role": .string("user"), "content": .string("Hi"), "timestamp": .number(100)]),
+            .object(["role": .string("assistant"), "content": .string("Hello")])
+        ])])
+        let live: [HermesTranscriptEvent] = [.init(id: "live", kind: .user("Hi")),
+                                            .init(id: "reply", kind: .assistant("Hello", streaming: true))]
+        let snapshot: HermesJSON = .object(["inflight": .object(["started_at": .number(99)])])
+        precondition(HermesHistoryProjection.items(history, live: live, snapshot: snapshot, inFlightUserID: "live") == live)
+        precondition(HermesHistoryProjection.items(history, live: live).count == 4)
     }
 }
 

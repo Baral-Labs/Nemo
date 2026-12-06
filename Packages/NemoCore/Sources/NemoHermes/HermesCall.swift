@@ -25,12 +25,18 @@ public enum HermesCall: Equatable, Sendable {
     }
 
     case sessionList(profile: String)
+    case profilesList
     case sessionCreate(profile: String)
     case sessionNew(profile: String, cwd: String? = nil)
     case sessionResume(profile: String, sessionID: String, omitMessages: Bool = true)
     case sessionEventsSince(profile: String, sessionID: String, lastSeen: Int, replayEpoch: String?)
     case sessionDetach(profile: String, sessionID: String, subscriptionID: String)
     case sessionActiveList(profile: String? = nil)
+    case projectsTree(profile: String)
+    case sessionRename(runtime: String, title: String)
+    case sessionClose(runtime: String)
+    case sessionDelete(profile: String, key: String)
+    case sessionMutate(profile: String, runtime: String, revision: Int, generation: Int?, title: String?)
     case promptSubmit(sessionID: String, text: String, fence: Fence? = nil)
     case sessionSteer(sessionID: String, text: String, fence: Fence? = nil)
     case sessionInterrupt(sessionID: String, fence: Fence? = nil)
@@ -44,11 +50,17 @@ public enum HermesCall: Equatable, Sendable {
     public var method: String {
         switch self {
         case .sessionList: "session.list"
+        case .profilesList: "profiles.list"
         case .sessionCreate, .sessionNew: "session.create"
         case .sessionResume: "session.resume"
         case .sessionEventsSince: "session.events.since"
         case .sessionDetach: "session.detach"
         case .sessionActiveList: "session.active_list"
+        case .projectsTree: "projects.tree"
+        case .sessionRename: "session.title"
+        case .sessionClose: "session.close"
+        case .sessionDelete: "session.delete"
+        case .sessionMutate: "session.mutate"
         case .promptSubmit: "prompt.submit"
         case .sessionSteer: "session.steer"
         case .sessionInterrupt: "session.interrupt"
@@ -66,6 +78,7 @@ public enum HermesCall: Equatable, Sendable {
         switch self {
         case .sessionList(let profile):
             p = ["profile": .string(profile), "title": .string("Bot Chat"), "include_hidden": .bool(true)]
+        case .profilesList: p = ["include_sessions": .bool(false)]
         case .sessionCreate(let profile):
             p = ["profile": .string(profile), "title": .string("Bot Chat"), "hidden": .bool(true),
                  "follow_profile_config": .bool(true), "source": .string("gui")]
@@ -87,6 +100,15 @@ public enum HermesCall: Equatable, Sendable {
             p = ["profile": .string(profile), "session_id": .string(id), "subscription_id": .string(subscription)]
         case .sessionActiveList(let profile):
             p = profile.map { ["profile": .string($0)] } ?? [:]
+        case .projectsTree(let profile): p = ["profile": .string(profile)]
+        case .sessionRename(let runtime, let title): p = ["session_id": .string(runtime), "title": .string(title)]
+        case .sessionClose(let runtime): p = ["session_id": .string(runtime)]
+        case .sessionDelete(let profile, let key): p = ["profile": .string(profile), "session_id": .string(key)]
+        case .sessionMutate(let profile, let runtime, let revision, let generation, let title):
+            p = ["profile": .string(profile), "session_id": .string(runtime), "request_id": .string(UUID().uuidString),
+                 "expected_revision": .number(Double(revision)), "operation": .string(title == nil ? "delete" : "rename"),
+                 "payload": .object(title.map { ["title": .string($0)] } ?? [:])]
+            if title == nil, let generation { p["expected_generation"] = .number(Double(generation)) }
         case .promptSubmit(let id, let text, let fence):
             p = ["session_id": .string(id), "text": .string(text), "queued": .bool(true)]
             if canonical {
