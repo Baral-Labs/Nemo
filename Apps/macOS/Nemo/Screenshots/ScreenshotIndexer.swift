@@ -55,13 +55,11 @@ final class ScreenshotIndexer {
     @ObservationIgnored private var rescanRequested = false
     @ObservationIgnored private var isClearing = false
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
-    @ObservationIgnored private var timer: Timer?
+    var hasArmedTimer: Bool { debounce != nil }
     @ObservationIgnored private var debounce: Task<Void, Never>?
     @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
     @ObservationIgnored private var openedStore: ScreenshotIndexStore?
     @ObservationIgnored private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "Screenshots")
-
-    private static let rescanInterval: TimeInterval = 300
 
     var store: ScreenshotIndexStore? {
         if let openedStore { return openedStore }
@@ -100,9 +98,10 @@ final class ScreenshotIndexer {
         applied = nil
     }
 
-    /// Looks for new or changed screenshots now (the launcher opening, a folder change, the periodic timer).
+    /// Looks for new or changed screenshots now (the launcher opening or a folder change).
     func rescan() {
         guard Self.isEnabled else { return }
+        if watcher == nil { watch(folder) }
         runPass()
     }
 
@@ -139,10 +138,6 @@ final class ScreenshotIndexer {
         refreshCounts()
         phase = .idle
         watch(configuration.folder)
-        timer = Timer.scheduledTimer(withTimeInterval: Self.rescanInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.rescan() }
-        }
-        timer?.tolerance = 60
         runPass()
     }
 
@@ -153,20 +148,21 @@ final class ScreenshotIndexer {
         rescanRequested = false
         debounce?.cancel()
         debounce = nil
-        timer?.invalidate()
-        timer = nil
         watcher?.cancel()
         watcher = nil
     }
 
     private func watch(_ folder: URL) {
-        let descriptor = open(folder.path(percentEncoded: false), O_EVTONLY)
+        var descriptor = open(folder.path(percentEncoded: false), O_EVTONLY)
+        // A missing folder can reappear without launching Nemo again. Watch its parent until then.
+        if descriptor < 0 { descriptor = open(folder.deletingLastPathComponent().path(percentEncoded: false), O_EVTONLY) }
         guard descriptor >= 0 else { return }
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .rename, .delete], queue: .main)
+        let watchedDescriptor = descriptor
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: watchedDescriptor, eventMask: [.write, .rename, .delete], queue: .main)
         source.setEventHandler { [weak self] in
             Task { @MainActor in self?.folderChanged() }
         }
-        source.setCancelHandler { close(descriptor) }
+        source.setCancelHandler { close(watchedDescriptor) }
         source.resume()
         watcher = source
     }
@@ -176,8 +172,11 @@ final class ScreenshotIndexer {
         debounce?.cancel()
         debounce = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            self?.rescan()
+            guard !Task.isCancelled, let self else { return }
+            self.debounce = nil
+            self.watcher?.cancel()
+            self.watcher = nil
+            self.rescan()
         }
     }
 

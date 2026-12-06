@@ -39,33 +39,51 @@ final class NextMeetingService: StatusContributor {
     private var fetching = false
     private var refreshTimer: Timer?
     private var wakeObserver: (any NSObjectProtocol)?
+    private var dayObserver: (any NSObjectProtocol)?
+    private var observingAgenda = false
+    var hasArmedTimer: Bool { refreshTimer?.isValid == true }
+    var isFetching: Bool { fetching }
     private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "NextMeeting")
 
     func start() {
-        AgendaStore.shared.onChange { [weak self] in self?.refresh() }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
         refresh()
     }
 
     /// Reloads today's events and reschedules the next refresh.
     func refresh() {
-        defer { scheduleRefresh() }
         guard NextMeetingSettings.show, NextMeetingSettings.hasCalendarAccess else {
+            refreshTimer?.invalidate(); refreshTimer = nil
+            if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+            wakeObserver = nil
+            if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
+            dayObserver = nil
             events = []
             linkedIDs = []
             StatusItemCoordinator.shared.update()
             return
         }
+        if !observingAgenda {
+            AgendaStore.shared.onChange { [weak self] in if NextMeetingSettings.show { self?.refresh() } }
+            observingAgenda = true
+        }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        if dayObserver == nil {
+            dayObserver = NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
         guard !fetching else { return }
         fetching = true
-        let store = AgendaStore.shared.store
         Task {
             let loaded = await Task.detached(priority: .utility) { () -> ([EventCandidate], Set<String>) in
-                let events = Self.fetch(store: store)
+                let events = Self.fetch(store: EKEventStore())
                 return (events, Set(events.filter { $0.meetingLink != nil }.map(\.id)))
             }.value
+            guard NextMeetingSettings.show, NextMeetingSettings.hasCalendarAccess else { fetching = false; return }
             (events, linkedIDs) = loaded
             fetching = false
             StatusItemCoordinator.shared.update()
@@ -76,12 +94,26 @@ final class NextMeetingService: StatusContributor {
     /// The text changes once a minute, so refresh when the shown countdown will next change (at most 60 s away).
     private func scheduleRefresh() {
         refreshTimer?.invalidate()
+        refreshTimer = nil
+        guard NextMeetingSettings.show, NextMeetingSettings.hasCalendarAccess else { return }
         let now = Date.now
-        var delay: TimeInterval = 60
-        if let meeting = select(now: now, options: NextMeetingSettings.options), !meeting.isInProgress {
+        let options = NextMeetingSettings.options
+        let delay: TimeInterval
+        if let meeting = select(now: now, options: options), !meeting.isInProgress {
             let until = meeting.secondsUntilStart(at: now)
             let minutes = (until / 60).rounded(.up)
             delay = min(60, max(1, until - (minutes - 1) * 60 + 0.2))
+        } else if let meeting = select(now: now, options: options) {
+            delay = max(1, meeting.event.end.timeIntervalSince(now) + 0.2)
+        } else {
+            var all = options
+            all.alwaysShowToday = true
+            all.windowMinutes = 24 * 60 * 2
+            guard let next = select(now: now, options: all) else { return }
+            let window = next.event.start.addingTimeInterval(-Double(options.windowMinutes) * 60)
+            let midnight = Calendar.current.startOfDay(for: next.event.start)
+            let due = options.alwaysShowToday ? min(window, midnight) : window
+            delay = max(1, due.timeIntervalSince(now) + 0.2)
         }
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }

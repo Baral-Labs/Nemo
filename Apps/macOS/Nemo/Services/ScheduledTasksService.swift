@@ -7,11 +7,11 @@ import Observation
 import OSLog
 import UserNotifications
 
-/// Runs scheduled agent tasks while Nemo is open: checks the clock twice a minute and after every wake,
+/// Runs scheduled agent tasks while Nemo is open: arms one timer for the next due task and checks after wake,
 /// runs what is due without asking for approval, and posts a notification when each run finishes.
 @MainActor @Observable
 final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
-    static let shared = ScheduledTasksService()
+    static let shared = ScheduledTasksService(store: ScheduledTaskStore(tasksURL: AppPaths.scheduledTasks, runsURL: AppPaths.taskRuns))
 
     private(set) var tasks: [ScheduledTask] = []
     private(set) var runs: [TaskRun] = []
@@ -20,14 +20,16 @@ final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
     /// Opens Settings › Tasks; set by the app delegate.
     @ObservationIgnored var openTasksSettings: (() -> Void)?
 
-    @ObservationIgnored private let store = ScheduledTaskStore(tasksURL: AppPaths.scheduledTasks, runsURL: AppPaths.taskRuns)
+    @ObservationIgnored private let store: ScheduledTaskStore
     @ObservationIgnored private let scheduler: TaskScheduler
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var started = false
+    var hasArmedTimer: Bool { timer?.isValid == true }
     @ObservationIgnored private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "ScheduledTasks")
 
-    private override init() {
-        let store = store
+    init(store: ScheduledTaskStore) {
+        self.store = store
         scheduler = TaskScheduler(store: store) { task, scheduledFor in
             await ScheduledTasksService.execute(task, scheduledFor: scheduledFor)
         }
@@ -36,7 +38,8 @@ final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func start() {
-        guard timer == nil else { return }
+        guard !started else { return }
+        started = true
         let scheduler = scheduler
         Task { [weak self] in
             await scheduler.setOnRunFinished { run, task in
@@ -44,19 +47,12 @@ final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
             }
             await self?.tick()
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.tick() }
-        }
-        timer?.tolerance = 5
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in await self?.tick() }
-        }
         UNUserNotificationCenter.current().delegate = self
+        armNextTimer()
     }
 
     func stop() {
+        started = false
         timer?.invalidate()
         timer = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
@@ -111,6 +107,8 @@ final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
     // MARK: Running
 
     private func tick() async {
+        guard started else { return }
+        armNextTimer()
         await scheduler.tick()
         reload()
     }
@@ -118,6 +116,32 @@ final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
     private func reload() {
         tasks = store.allTasks()
         runs = store.allRuns()
+        armNextTimer()
+    }
+
+    private func armNextTimer() {
+        timer?.invalidate()
+        timer = nil
+        guard started else { return }
+        let now = Date.now
+        guard let next = tasks.filter(\.isEnabled).compactMap({ $0.nextRun(after: now) }).min() else {
+            if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+            wakeObserver = nil
+            return
+        }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in await self?.tick() }
+            }
+        }
+        let timer = Timer(timeInterval: max(0.05, next.timeIntervalSince(now)), repeats: false) { [weak self] _ in
+            Task { @MainActor in await self?.tick() }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     private func finished(_ run: TaskRun, task: ScheduledTask) {
@@ -151,6 +175,7 @@ final class ScheduledTasksService: NSObject, UNUserNotificationCenterDelegate {
             guard value.tools else {
                 return failure("This model can't use tools, or tools are turned off in Settings › AI. Pick another model for this task.")
             }
+            await MCPService.shared.start()
             let base = AgentPrompt.system(nil)
             let runner = TaskRunner(client: value.client, model: value.model, registry: await AgentServices.activeRegistry,
                                     audit: AgentServices.audit,

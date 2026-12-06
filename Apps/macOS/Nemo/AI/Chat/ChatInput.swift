@@ -10,6 +10,9 @@ struct ChatInput: NSViewRepresentable {
     let canSend: Bool
     let send: () -> Void
     let cancelEdit: (() -> Void)?
+    var queue: (() -> Void)? = nil
+    var pasteAttachments: (() -> Bool)? = nil
+    var handleKey: ((UInt16) -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -57,6 +60,9 @@ struct ChatInput: NSViewRepresentable {
         editor.canSend = canSend
         editor.send = send
         editor.cancelEdit = cancelEdit
+        editor.queue = queue
+        editor.pasteAttachments = pasteAttachments
+        editor.handleKey = handleKey
         editor.needsDisplay = true
         if focused.wrappedValue, editor.window?.firstResponder !== editor {
             Task { @MainActor [weak editor, weak coordinator = context.coordinator] in
@@ -94,10 +100,20 @@ struct ChatInput: NSViewRepresentable {
         var send: (() -> Void)?
         var cancelEdit: (() -> Void)?
         var onFocus: ((Bool) -> Void)?
+        var queue: (() -> Void)?
+        var pasteAttachments: (() -> Bool)?
+        var handleKey: ((UInt16) -> Bool)?
 
         override func keyDown(with event: NSEvent) {
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if modifiers.isEmpty, !hasMarkedText(), !event.isARepeat, handleKey?(event.keyCode) == true { return }
             if event.keyCode == 36 || event.keyCode == 76 {
                 let flags = event.modifierFlags
+                if let queue, canSend, !hasMarkedText(), !event.isARepeat,
+                   flags.contains(.option), !flags.contains(.shift), !flags.contains(.control), !flags.contains(.command) {
+                    queue()
+                    return
+                }
                 switch ChatReturnAction.resolve(
                     isComposing: hasMarkedText(), shift: flags.contains(.shift),
                     option: flags.contains(.option), control: flags.contains(.control),
@@ -119,6 +135,11 @@ struct ChatInput: NSViewRepresentable {
                 return
             }
             super.keyDown(with: event)
+        }
+
+        override func paste(_ sender: Any?) {
+            if pasteAttachments?() == true { return }
+            super.paste(sender)
         }
 
         override func becomeFirstResponder() -> Bool {

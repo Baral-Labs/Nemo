@@ -582,7 +582,7 @@ private struct ChatComposer<ModelPicker: View>: View {
     }
 }
 
-private struct AttachmentChips: View {
+struct AttachmentChips: View {
     let attachments: [AIAttachment]
     let onRemove: ((UUID) -> Void)?
 

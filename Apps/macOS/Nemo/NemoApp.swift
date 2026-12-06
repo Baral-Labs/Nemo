@@ -6,6 +6,12 @@ import NemoCore
 @main
 enum NemoMain {
     @MainActor static func main() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["NEMO_IDLE_TEST"] == "1" {
+            IdleServiceChecks.run()
+            return
+        }
+        #endif
         LegacyMigrator.run()
         NemoApp.main()
     }

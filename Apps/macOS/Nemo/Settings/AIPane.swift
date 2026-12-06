@@ -18,6 +18,8 @@ struct AISettingsView: View {
                     .id(id)
             }
 
+            HermesServerSection()
+
             AICommandsSection(settings: settings)
             AgentToolsSection(settings: settings)
             MemorySection(settings: settings)

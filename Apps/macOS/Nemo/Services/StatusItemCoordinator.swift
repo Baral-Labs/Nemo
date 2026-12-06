@@ -111,6 +111,22 @@ final class StatusItemCoordinator: NSObject, NSMenuDelegate {
         add("Open \(AppIdentity.name)", to: menu) { $0.openLauncher() }
         add("Open AI Chat", to: menu) { $0.openChat() }
         add("Settings…", key: ",", to: menu) { $0.openSettings() }
+        #if DEBUG
+        menu.addItem(ClosureMenuItem(title: "Idle Report…") {
+            let report = [
+                "MCP: \(MCPService.shared.isStarted ? "started" : "idle")",
+                "Scheduled tasks timer: \(ScheduledTasksService.shared.hasArmedTimer ? "armed" : "off")",
+                "Screenshot index: \(ScreenshotIndexer.shared.isBusy ? "working" : "idle"); timer: \(ScreenshotIndexer.shared.hasArmedTimer ? "armed" : "off")",
+                "Focus: \(FocusService.shared.isActive ? "active" : "idle"); end timer: \(FocusService.shared.hasEndTimer ? "armed" : "off"); browser timer: \(FocusService.shared.hasPollTimer ? "armed" : "off")",
+                "Next meeting: \(NextMeetingService.shared.isFetching ? "loading" : "idle"); timer: \(NextMeetingService.shared.hasArmedTimer ? "armed" : "off")",
+                "Browser data: \(BrowserDataStore.shared.isLoading ? "loading" : "idle"); no timer"
+            ].joined(separator: "\n")
+            let alert = NSAlert()
+            alert.messageText = "Idle Report"
+            alert.informativeText = report
+            alert.runModal()
+        })
+        #endif
         menu.addItem(.separator())
         add("Quit \(AppIdentity.name)", key: "q", to: menu) { _ in NSApp.terminate(nil) }
     }

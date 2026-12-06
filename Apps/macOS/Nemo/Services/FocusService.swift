@@ -56,6 +56,9 @@ final class FocusService: StatusContributor {
     @ObservationIgnored private var pollInFlight = false
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
     @ObservationIgnored private var wakeObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var preferencesObserver: (any NSObjectProtocol)?
+    var hasEndTimer: Bool { endTimer?.isValid == true }
+    var hasPollTimer: Bool { pollTimer?.isValid == true }
     @ObservationIgnored private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "Focus")
 
     var session: FocusSession? { tracker.session }
@@ -63,9 +66,6 @@ final class FocusService: StatusContributor {
 
     func start() {
         tracker = store.load() ?? FocusTracker()
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.expireIfNeeded() }
-        }
         if tracker.session != nil {
             if tracker.isActive(at: .now) {
                 beginEnforcing(hideRunning: false)
@@ -149,6 +149,11 @@ final class FocusService: StatusContributor {
         if let session = tracker.session, endTimer == nil || !(endTimer?.isValid ?? false) { scheduleEnd(for: session) }
         stopObserversAndPolling()
         let center = NSWorkspace.shared.notificationCenter
+        if wakeObserver == nil {
+            wakeObserver = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.expireIfNeeded() }
+            }
+        }
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -163,24 +168,40 @@ final class FocusService: StatusContributor {
         if hideRunning {
             for app in NSWorkspace.shared.runningApplications { enforce(app, terminate: false) }
         }
+        preferencesObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateBrowserPolling() }
+        }
+        updateBrowserPolling()
+        pollBrowsers()
+    }
+
+    private func updateBrowserPolling() {
+        guard isActive, !FocusSettings.blockedSites.isEmpty else {
+            pollTimer?.invalidate(); pollTimer = nil
+            return
+        }
+        guard pollTimer == nil else { return }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollBrowsers() }
         }
         timer.tolerance = 0.5
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
-        pollBrowsers()
     }
 
     private func stopEnforcing() {
         endTimer?.invalidate()
         endTimer = nil
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
         stopObserversAndPolling()
     }
 
     private func stopObserversAndPolling() {
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers = []
+        if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }
+        preferencesObserver = nil
         pollTimer?.invalidate()
         pollTimer = nil
     }
