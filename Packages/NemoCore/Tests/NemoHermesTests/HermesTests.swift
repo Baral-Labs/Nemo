@@ -1,0 +1,290 @@
+import Foundation
+import Testing
+@testable import NemoHermes
+
+@Suite(.serialized) @MainActor struct HermesTests {
+    private func passwordConnection(_ host: MockHTTP, store: MemoryCredentials = MemoryCredentials(),
+                                    headers: [HermesHeader] = []) throws -> HermesConnection {
+        try HermesConnection(address: host.address,
+                             authentication: .password(username: "alice", password: "password-fixture", credentialKey: "server-1"),
+                             headers: headers, credentialStore: store, configuration: mockConfiguration())
+    }
+
+    private func options(_ factory: SocketFactory, now: ContinuousClock.Instant = ContinuousClock().now) -> HermesGateway.Options {
+        .init(socketFactory: { factory.make($0) }, now: { now }, automaticHeartbeat: false)
+    }
+
+    @Test func pinnedRevisionAndTolerantEvent() throws {
+        #expect(NemoHermes.testedHermesAgentSHA == "3b421578588243f920886e6fe79a6faa87ea026e")
+        let event = try JSONDecoder().decode(HermesJSON.self, from: Data(#"{"type":"message.delta","seq":3,"payload":{"text":"hi","new_field":{"x":[1,true,null]}},"future":"field"}"#.utf8))
+        #expect(event["type"].text == "message.delta")
+        #expect(event["payload"]["text"].text == "hi")
+        #expect(event["payload"]["new_field"]["x"].list?.count == 3)
+        #expect(event["omitted"] == .null)
+    }
+
+    @Test func passwordSignInStoresCredentialAndSessionCookie() async throws {
+        let host = MockHTTP(.password), store = MemoryCredentials()
+        let connection = try passwordConnection(host, store: store)
+        defer { connection.retire() }
+        try await connection.signIn()
+        #expect(try store.string(for: "server-1") == "password-fixture")
+        #expect(host.requests("/auth/password-login").count == 1)
+        let body = try JSONDecoder().decode(HermesJSON.self, from: #require(host.requestBodies("/auth/password-login").first))
+        #expect(body["username"].text == "alice")
+        #expect(body["provider"].text == "basic")
+        let identity = try #require(host.requests("/api/auth/me").first)
+        #expect(identity.value(forHTTPHeaderField: "Cookie")?.contains("session=fixture-cookie") == true)
+        #expect(connection.serverInstallID == "host-1")
+        #expect(connection.serverVersion == "0.23.1")
+    }
+
+    @Test func openPageTokenIsUsedForRESTAndUpgrade() async throws {
+        let host = MockHTTP(.open)
+        let connection = try HermesConnection(address: host.address, authentication: .open,
+                                               credentialStore: MemoryCredentials(), configuration: mockConfiguration())
+        defer { connection.retire() }
+        try await connection.signIn()
+        let active = try #require(host.requests("/api/profiles/active").first)
+        #expect(active.value(forHTTPHeaderField: "X-Hermes-Session-Token") == "page-secret")
+        let upgrade = try await connection.gatewayUpgrade()
+        #expect(URLComponents(url: try #require(upgrade.url), resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "page-secret")
+        #expect(upgrade.value(forHTTPHeaderField: "Sec-WebSocket-Protocol") == nil)
+        #expect(host.requests("/api/auth/ws-ticket").isEmpty)
+    }
+
+    @Test func proxyHeadersAndTicketedUpgrade() async throws {
+        let host = MockHTTP(.password)
+        let socket = ScriptedSocket(), factory = SocketFactory([socket])
+        let connection = try passwordConnection(host, headers: [HermesHeader(name: "CF-Access-Client-Id", value: "proxy-id"),
+                                                                  HermesHeader(name: "CF-Access-Client-Secret", value: "proxy-secret")])
+        defer { connection.retire() }
+        let gateway = connection.gateway(profile: "work", options: options(factory))
+        try await gateway.connect()
+        let ticket = try #require(host.requests("/api/webapp/socket-ticket").first)
+        #expect(ticket.httpMethod == "POST")
+        #expect(ticket.value(forHTTPHeaderField: "CF-Access-Client-Secret") == "proxy-secret")
+        let query = URLComponents(url: try #require(ticket.url), resolvingAgainstBaseURL: false)?.queryItems
+        #expect(query?.contains(URLQueryItem(name: "socket", value: "gateway")) == true)
+        #expect(query?.contains(URLQueryItem(name: "profile", value: "work")) == true)
+        let upgrade = try #require(factory.requests.first)
+        #expect(upgrade.url?.scheme == "wss")
+        #expect(upgrade.url?.path == "/api/ws")
+        #expect(upgrade.url?.query == nil)
+        #expect(upgrade.value(forHTTPHeaderField: "Sec-WebSocket-Protocol") == "hermes-gateway-v1, hermes-gateway-ticket.ticket-fixture")
+        #expect(upgrade.value(forHTTPHeaderField: "CF-Access-Client-Id") == "proxy-id")
+        #expect(upgrade.value(forHTTPHeaderField: "CF-Access-Client-Secret") == "proxy-secret")
+        let capabilities = await socket.sent("client.capabilities")
+        #expect(capabilities.first?["params"]["server_requests"].flag == true)
+        #expect(connection.gateway(profile: "work") === gateway)
+    }
+
+    @Test func concurrent401sShareExactlyOneReauthentication() async throws {
+        let host = MockHTTP(.password)
+        host.enableSimultaneousUnauthorized()
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        try await connection.signIn()
+        async let first = connection.data(.profilesActive)
+        async let second = connection.data(.profilesActive)
+        _ = try await (first, second)
+        #expect(host.requests("/auth/password-login").count == 2)
+        #expect(host.requests("/api/profiles/active").count == 4)
+    }
+
+    @Test func concurrentOpen401sSharePageTokenRefresh() async throws {
+        let host = MockHTTP(.open)
+        let connection = try HermesConnection(address: host.address, authentication: .open,
+                                               credentialStore: MemoryCredentials(), configuration: mockConfiguration())
+        defer { connection.retire() }
+        try await connection.signIn()
+        host.enableSimultaneousUnauthorized()
+        async let first = connection.data(.profilesActive)
+        async let second = connection.data(.profilesActive)
+        _ = try await (first, second)
+        #expect(host.requests("/").count == 2)
+        #expect(host.requests("/api/profiles/active").count == 6)
+        #expect(host.requests("/api/profiles/active").allSatisfy {
+            $0.value(forHTTPHeaderField: "X-Hermes-Session-Token") == "page-secret"
+        })
+    }
+
+    @Test func heartbeatAndSilenceMarkTheSocketStale() async throws {
+        let host = MockHTTP(.password), socket = ScriptedSocket(), factory = SocketFactory([socket])
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        let now = ContinuousClock().now
+        let gateway = connection.gateway(options: options(factory, now: now))
+        try await gateway.connect()
+        gateway.heartbeatTick(at: now.advanced(by: .seconds(15)))
+        await socket.waitForSent("gateway.ping")
+        #expect(gateway.state == .connected)
+        gateway.heartbeatTick(at: now.advanced(by: .seconds(45)))
+        #expect(gateway.state == .stale)
+    }
+
+    @Test func reconnectReplaysCursorAndDoesNotResendPrompt() async throws {
+        let host = MockHTTP(.password), first = ScriptedSocket(), second = ScriptedSocket()
+        await second.setReplay(latest: 1)
+        let factory = SocketFactory([first, second]), connection = try passwordConnection(host)
+        defer { connection.retire() }
+        let gateway = connection.gateway(profile: "work", options: options(factory))
+        let session = HermesSession(gateway: gateway, profile: "work", storedKey: "stored", automaticReconnect: false)
+        defer { session.close() }
+        _ = try await session.reconnect()
+        _ = try await session.call(.promptSubmit(sessionID: "runtime", text: "hello", fence: session.fence))
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            session.onEvent = { _ in continuation.resume() }
+            Task {
+                do { try await first.emit(.object(["session_id": .string("runtime"), "seq": .number(1), "type": .string("message.delta")])) }
+                catch { Issue.record("Could not emit scripted event: \(error)"); continuation.resume() }
+            }
+        }
+        #expect(session.sequence == 1)
+        gateway.close()
+        let recovery = try await session.reconnect()
+        #expect(!recovery.reset)
+        let replay = try #require(await second.sent("session.events.since").first)
+        #expect(replay["params"]["last_seen"].integer == 1)
+        #expect(replay["params"]["replay_epoch"].text == "session-epoch")
+        #expect(replay["params"]["profile"].text == "work")
+        #expect(await first.sent("prompt.submit").count == 1)
+        #expect(await second.sent("prompt.submit").isEmpty)
+        #expect(await second.sent("session.resume").count == 2)
+    }
+
+    @Test func recoveryDeduplicatesFramesHeldDuringReplay() async throws {
+        let host = MockHTTP(.password), socket = ScriptedSocket(), factory = SocketFactory([socket])
+        let first = HermesJSON.object(["session_id": .string("runtime"), "seq": .number(1), "type": .string("message.start")])
+        let second = HermesJSON.object(["session_id": .string("runtime"), "seq": .number(2), "type": .string("message.delta")])
+        await socket.setReplay(latest: 1, events: [first])
+        await socket.setBeforeReplay([first, second])
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        let gateway = connection.gateway(profile: "work", options: options(factory))
+        let session = HermesSession(gateway: gateway, profile: "work", storedKey: "stored", automaticReconnect: false)
+        defer { session.close() }
+        let recovery = try await session.reconnect()
+        #expect(recovery.replayedEvents == [first])
+        #expect(recovery.bufferedEvents == [second])
+        #expect(session.sequence == 2)
+    }
+
+    @Test func sessionRPCAndTranscriptShapes() async throws {
+        let host = MockHTTP(.password), socket = ScriptedSocket(), factory = SocketFactory([socket])
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        let gateway = connection.gateway(profile: "work", options: options(factory))
+        try await gateway.connect()
+        _ = try await gateway.call(.sessionNew(profile: "work", cwd: "/workspace"))
+        _ = try await gateway.call(.promptSubmit(sessionID: "runtime", text: "hello", fence: .init(profile: "work", generation: 3)))
+        _ = try await gateway.call(.approvalRespond(sessionID: "runtime", requestID: "prompt", choice: .once,
+                                                    fence: .init(profile: "work", generation: 3)))
+        _ = try await gateway.call(.clarifyRespond(sessionID: "runtime", promptID: "clarify", answer: "yes",
+                                                   fence: .init(profile: "work", generation: 3)))
+        _ = try await gateway.call(.requestAnswer(id: "request", result: .answer("yes")))
+        _ = try await gateway.call(.clarifyLock(requestID: "request", questionID: "question", answer: "yes"))
+        let create = try #require(await socket.sent("session.create").first)
+        #expect(create["params"]["source"].text == "gui")
+        #expect(create["params"]["cwd"].text == "/workspace")
+        let prompt = try #require(await socket.sent("prompt.submit").first)
+        #expect(prompt["params"]["queued"].flag == true)
+        #expect(prompt["params"]["submission_id"].text?.isEmpty == false)
+        let approval = try #require(await socket.sent("approval.respond").first)
+        #expect(approval["params"]["prompt_id"].text == "prompt")
+        #expect(approval["params"]["execution_generation"].integer == 3)
+        let clarify = try #require(await socket.sent("clarify.respond").first)
+        #expect(clarify["params"]["answer"].text == "yes")
+        let legacy = try #require(await socket.sent("request.answer").first)
+        #expect(legacy["params"]["result"]["answer"].text == "yes")
+        let lock = try #require(await socket.sent("clarify.lock").first)
+        #expect(lock["params"]["question_id"].text == "question")
+        _ = try await connection.data(.sessionList(profile: "work", offset: 100))
+        _ = try await connection.data(.sessionMessages(key: "stored", profile: "work", offset: 0))
+        let list = try #require(host.requests("/api/sessions").first)
+        let items = URLComponents(url: try #require(list.url), resolvingAgainstBaseURL: false)?.queryItems
+        #expect(items?.contains(URLQueryItem(name: "offset", value: "100")) == true)
+        let messages = try #require(host.requests("/api/sessions/stored/messages").first)
+        let query = URLComponents(url: try #require(messages.url), resolvingAgainstBaseURL: false)?.queryItems
+        #expect(query?.contains(URLQueryItem(name: "include_compacted", value: "true")) == true)
+    }
+
+    @Test func sharedSessionDetachesAfterLastHolderLeaves() async throws {
+        let host = MockHTTP(.password), socket = ScriptedSocket(), factory = SocketFactory([socket])
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        let gateway = connection.gateway(profile: "work", options: options(factory))
+        let first = HermesSession(gateway: gateway, profile: "work", storedKey: "stored", automaticReconnect: false)
+        let second = HermesSession(gateway: gateway, profile: "work", storedKey: "stored", automaticReconnect: false)
+        _ = try await first.reconnect()
+        _ = try await second.reconnect()
+        first.close()
+        _ = try await second.call(.approvalPending(sessionID: "runtime"))
+        #expect(await socket.sent("session.detach").isEmpty)
+        second.close()
+        await socket.waitForSent("session.detach")
+        let detaches = await socket.sent("session.detach")
+        #expect(detaches.count == 1)
+        #expect(detaches.first?["params"]["subscription_id"].text == "sub")
+    }
+
+    @Test func refusesUnsafeHeadersAndDoesNotStoreRejectedPassword() async throws {
+        let host = MockHTTP(.password), store = MemoryCredentials()
+        #expect(throws: HermesError.invalidHeader) {
+            try passwordConnection(host, headers: [HermesHeader(name: "Cookie", value: "secret")])
+        }
+        #expect(throws: HermesError.invalidHeader) {
+            try passwordConnection(host, headers: [HermesHeader(name: "X-Test", value: "secret\r\nInjected: yes")])
+        }
+        host.set("/api/auth/me", MockReply(#"{"provider":"other"}"#))
+        let connection = try passwordConnection(host, store: store)
+        defer { connection.retire() }
+        do { try await connection.signIn(); Issue.record("Expected identity refusal") }
+        catch let error as HermesError { #expect(error == .wrongIdentity) }
+        #expect(try store.string(for: "server-1") == nil)
+    }
+
+    @Test func staleFencesAndReplayEpochRefusalsSurface() async throws {
+        let host = MockHTTP(.password), socket = ScriptedSocket(), factory = SocketFactory([socket])
+        await socket.setRefusal("session.interrupt")
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        let gateway = connection.gateway(profile: "work", options: options(factory))
+        let session = HermesSession(gateway: gateway, profile: "work", storedKey: "stored", automaticReconnect: false)
+        defer { session.close() }
+        _ = try await session.reconnect()
+        do {
+            _ = try await session.call(.sessionInterrupt(sessionID: "runtime", fence: session.fence))
+            Issue.record("Expected stale generation refusal")
+        } catch let error as HermesFenceRefusal {
+            #expect(error.reason == .generation)
+            #expect(error.generation == 4)
+        }
+        let sent = try #require(await socket.sent("session.interrupt").first)
+        #expect(sent["params"]["execution_generation"].integer == 3)
+        await socket.setReplay(latest: 0, requireSnapshot: true)
+        do {
+            _ = try await session.reconnect()
+            Issue.record("Expected replay snapshot refusal")
+        } catch let error as HermesError { #expect(error == .replayRequiresSnapshot) }
+    }
+
+    @Test func hostIdentityAndVersionAreChecked() async throws {
+        let host = MockHTTP(.password)
+        let connection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: "pass", credentialKey: "key"),
+            expectedInstallID: "another-install", credentialStore: MemoryCredentials(), configuration: mockConfiguration())
+        defer { connection.retire() }
+        do { try await connection.signIn(); Issue.record("Expected different host") }
+        catch let error as HermesError { #expect(error == .differentHost) }
+        #expect(host.requests("/auth/password-login").isEmpty)
+
+        let oldHost = MockHTTP(.password)
+        oldHost.set("/api/status", MockReply(#"{"auth_required":true,"auth_providers":["basic"],"version":"0.20.0"}"#))
+        let oldConnection = try passwordConnection(oldHost)
+        defer { oldConnection.retire() }
+        do { try await oldConnection.signIn(); Issue.record("Expected old host refusal") }
+        catch let error as HermesError { #expect(error == .outdated("0.20.0")) }
+        #expect(oldHost.requests("/auth/password-login").isEmpty)
+    }
+}
