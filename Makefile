@@ -18,6 +18,7 @@ test-core:
 	swift test --package-path Packages/NemoCore
 
 test-native: build
+	NEMO_IDLE_TEST=1 $(DERIVED)/Build/Products/Debug/Nemo.app/Contents/MacOS/Nemo
 	@test "$$(/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSAllowsArbitraryLoads' $(DERIVED)/Build/Products/Debug/Nemo.app/Contents/Info.plist)" = "true"
 	@if /usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSAllowsLocalNetworking' $(DERIVED)/Build/Products/Debug/Nemo.app/Contents/Info.plist >/dev/null 2>&1; then \
 		echo "NSAllowsLocalNetworking overrides NSAllowsArbitraryLoads on supported macOS versions"; exit 1; fi

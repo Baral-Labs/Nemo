@@ -53,6 +53,8 @@ struct HermesNativeSocket: HermesSocket {
     private var opening: Task<Void, Error>?
     private var reader: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
+    /// True only after all socket-owned work has been retired.
+    public var isQuiescent: Bool { socket == nil && opening == nil && reader == nil && heartbeat == nil && pending.isEmpty }
     private var generation = 0
     var socketGeneration: Int { generation }
     private var nextID = 0

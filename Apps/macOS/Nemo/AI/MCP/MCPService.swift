@@ -32,19 +32,34 @@ final class MCPService {
     private(set) var signingIn: Set<UUID> = []
     private(set) var signInErrors: [UUID: String] = [:]
     private var signInTasks: [UUID: Task<Void, Never>] = [:]
+    private(set) var isStarted = false
+    @ObservationIgnored private var startTask: Task<Void, Never>?
 
     /// Nemo's own tools plus the connected ones, rebuilt only when the connectors change.
     private(set) var registry = AgentServices.builtInRegistry
 
-    private init() {
-        store = MCPServerStore(url: AppPaths.mcpServers, keychain: Keychain())
-        manager = MCPManager(store: store, factory: AppMCPTransportFactory())
-        Task { await observe() }
+    private convenience init() {
+        self.init(store: MCPServerStore(url: AppPaths.mcpServers, keychain: Keychain()))
     }
 
-    /// Connects everything that's enabled. Called once, after launch.
-    func start() {
-        Task { await manager.connectEnabled(); await refresh() }
+    init(store: MCPServerStore) {
+        self.store = store
+        manager = MCPManager(store: store, factory: AppMCPTransportFactory())
+    }
+
+    /// Connect only when a local agent actually needs tools. Concurrent runs share startup.
+    func start() async {
+        if let startTask { await startTask.value; return }
+        guard !isStarted else { return }
+        isStarted = true
+        let task = Task { @MainActor in
+            await observe()
+            await manager.connectEnabled()
+            await refresh()
+        }
+        startTask = task
+        await task.value
+        startTask = nil
     }
 
     /// Applies configuration changes: connects what's newly enabled, drops the rest.

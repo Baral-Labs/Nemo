@@ -33,6 +33,7 @@ final class HermesSessionController {
     private(set) var reducer: HermesTurnReducer?
     private(set) var initialInFlightUserID: String?
     private(set) var modelOptions: [HermesModelOption] = []
+    private(set) var suggestions: [HermesSuggestion] = []
     @ObservationIgnored var onTurnChange: (@MainActor () -> Void)?
     var items: [HermesTranscriptEvent] { reducer?.items ?? [] }
     var displayItems: [HermesTranscriptEvent] {
@@ -62,6 +63,7 @@ final class HermesSessionController {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     private var refreshAgain = false
     private var modelOptionsRevision = 0
+    private var catalogRevision = 0
 
     init(settings: HermesServerSettings = .shared, connectionFactory: (() throws -> HermesConnection)? = nil) {
         self.settings = settings
@@ -217,6 +219,7 @@ final class HermesSessionController {
         session?.close()
         session = nil; sessionGateway = nil
         reducer = nil; snapshot = nil; history = nil; historyError = nil; serverRequests = []; modelOptions = []; lastError = nil
+        suggestions = []; catalogRevision += 1
         modelOptionsRevision += 1
         initialReplayTurns = []
         initialInFlightUserID = nil
@@ -248,6 +251,7 @@ final class HermesSessionController {
             current.onError = { [weak self, weak current] error in
                 guard let self, let current, self.session === current else { return }
                 self.lastError = error
+                self.suggestions = []; self.catalogRevision += 1
                 if let failure = error as? HermesError {
                     switch failure {
                     case .replayRequiresSnapshot, .wrongIdentity, .differentHost, .outdated,
@@ -266,6 +270,7 @@ final class HermesSessionController {
                 self.state = .connected
                 self.restorePending(session: current)
                 self.refreshModelOptions(session: current)
+                self.refreshCatalog(session: current)
                 self.onTurnChange?()
             }
             let recovery = try await current.reconnect()
@@ -277,6 +282,7 @@ final class HermesSessionController {
             await loadPending(session: current)
             try check(owner)
             refreshModelOptions(session: current)
+            refreshCatalog(session: current)
 
             // History and live events stay separate: a snapshot may overlap the replay.
             do {
@@ -496,8 +502,9 @@ final class HermesSessionController {
         if let settingsObserver { settings.removeObserver(settingsObserver); self.settingsObserver = nil }
         session?.close(); session = nil; sessionGateway = nil
         connection?.retire(); connection = nil; connectionConfiguration = nil
-        sessions = []; projects = .null; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; modelOptions = []; lastError = nil
+        sessions = []; projects = .null; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; modelOptions = []; suggestions = []; lastError = nil
         modelOptionsRevision += 1
+        catalogRevision += 1
         initialReplayTurns = []
         initialInFlightUserID = nil
         state = .closed
@@ -609,6 +616,66 @@ final class HermesSessionController {
                 if let model = reply["model"].text { self.reducer?.setModel(model, provider: reply["provider"].text) }
             } catch { /* Optional on older servers. */ }
         }
+    }
+
+    private func refreshCatalog(session: HermesSession) {
+        catalogRevision += 1
+        let revision = catalogRevision
+        suggestions = []
+        Task { @MainActor [weak self, weak session] in
+            guard let self, let session, let runtime = session.runtimeID, let connection = self.connection else { return }
+            do {
+                let catalog = try await session.call(.commandsCatalog(sessionID: runtime))
+                let skillsData = try? await connection.data(.skills(profile: session.profile))
+                let skills = skillsData.flatMap { try? JSONDecoder().decode(HermesJSON.self, from: $0) } ?? .array([])
+                guard self.session === session, session.isConnected, session.runtimeID == runtime,
+                      self.catalogRevision == revision else { return }
+                self.suggestions = HermesSuggestion.catalog(catalog, skills: skills)
+            } catch { /* Optional on older servers. */ }
+        }
+    }
+
+    var dashboardURL: URL? { URL(string: settings.configuration.dashboardURL) }
+
+    func skillContent(_ name: String) async throws -> String {
+        let (session, _) = try activeSession()
+        guard let connection else { throw HermesError.stale }
+        let body = try await connection.data(.skillContent(name: name, profile: session.profile))
+        guard self.session === session, session.isConnected else { throw HermesError.stale }
+        let json = try JSONDecoder().decode(HermesJSON.self, from: body)
+        guard let content = json["content"].text else { throw HermesError.unsupported }
+        return content
+    }
+
+    /// The write route has no profile argument. Confirm the Dashboard's active profile first.
+    private func memoryConnection() async throws -> HermesConnection {
+        let (session, _) = try activeSession()
+        guard let connection else { throw HermesError.stale }
+        let body = try await connection.data(.profilesActive)
+        let json = try JSONDecoder().decode(HermesJSON.self, from: body)
+        guard self.session === session, session.isConnected else { throw HermesError.stale }
+        guard json["current"].text == session.profile else { throw HermesError.unsupported }
+        return connection
+    }
+
+    func loadMemory() async throws -> HermesServerMemory {
+        let owner = generation
+        let connection = try await memoryConnection()
+        let body = try await connection.data(.memory)
+        try check(owner)
+        guard self.connection === connection else { throw HermesError.stale }
+        return try HermesServerMemory(JSONDecoder().decode(HermesJSON.self, from: body))
+    }
+
+    func saveMemory(section: HermesMemorySection, content: String, memory: HermesServerMemory) async throws {
+        guard memory.permits(content, section: section) else { throw HermesMemoryLimitError() }
+        let owner = generation
+        let connection = try await memoryConnection()
+        let body = try await connection.data(.memoryWrite(section: section, content: content))
+        try check(owner)
+        guard self.connection === connection else { throw HermesError.stale }
+        let reply = try JSONDecoder().decode(HermesJSON.self, from: body)
+        guard reply["ok"].flag != false else { throw HermesError.unsupported }
     }
 
     private func loadPending(session: HermesSession) async {

@@ -19,6 +19,7 @@ targets:
     platform: macOS
     sources:
       - path: Apps/macOS/Nemo
+      - path: Tests/Native/IdleServiceChecks.swift
       - path: THIRD_PARTY_NOTICES.md
         buildPhase: resources
     dependencies:

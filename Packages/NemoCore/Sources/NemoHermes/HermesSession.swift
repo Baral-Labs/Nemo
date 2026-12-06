@@ -29,6 +29,7 @@ import Foundation
     private var eventObserver: UUID?
     private var disconnectObserver: UUID?
     private var recoveryTask: Task<Void, Never>?
+    var hasReconnectTask: Bool { recoveryTask != nil }
     private var recovering = false
     private var held: [HermesJSON] = []
     private var overflow = false

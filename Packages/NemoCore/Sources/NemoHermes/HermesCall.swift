@@ -56,6 +56,7 @@ public enum HermesCall: Equatable, Sendable {
     case requestAnswer(id: String, result: RequestAnswer)
     case clarifyLock(requestID: String, questionID: String, answer: String)
     case clientCapabilities
+    case commandsCatalog(sessionID: String)
 
     public var method: String {
         switch self {
@@ -84,6 +85,7 @@ public enum HermesCall: Equatable, Sendable {
         case .requestAnswer: "request.answer"
         case .clarifyLock: "clarify.lock"
         case .clientCapabilities: "client.capabilities"
+        case .commandsCatalog: "commands.catalog"
         }
     }
 
@@ -168,6 +170,7 @@ public enum HermesCall: Equatable, Sendable {
         case .clarifyLock(let request, let question, let answer):
             p = ["request_id": .string(request), "question_id": .string(question), "answer": .string(answer)]
         case .clientCapabilities: p = ["server_requests": .bool(true)]
+        case .commandsCatalog(let id): p = ["session_id": .string(id)]
         }
         return p
     }

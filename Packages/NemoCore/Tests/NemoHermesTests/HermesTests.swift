@@ -63,6 +63,55 @@ import Testing
         #expect(prompt["attachments"]?.list?.first?["mime"].text == "image/png")
     }
 
+    @Test func skillsAndMemoryUseHermexRequestShapes() async throws {
+        let host = MockHTTP(.password)
+        host.set("/api/skills", MockReply(#"[{"name":"Demo","enabled":true}]"#))
+        host.set("/api/skills/content", MockReply(##"{"name":"Demo","content":"# Demo"}"##))
+        host.set("/api/memory", MockReply(#"{"memory":"agent","user":"person"}"#))
+        host.set("/api/memory/write", MockReply(#"{"ok":true}"#))
+        let connection = try passwordConnection(host)
+        defer { connection.retire() }
+        _ = try await connection.data(.skills(profile: "work team"))
+        _ = try await connection.data(.skillContent(name: "C++ notes", profile: "work team"))
+        _ = try await connection.data(.memory)
+        _ = try await connection.data(.memoryWrite(section: .user, content: "hello"))
+        let skills = try #require(host.requests("/api/skills").first)
+        #expect(URLComponents(url: try #require(skills.url), resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "profile", value: "work team")])
+        let content = try #require(host.requests("/api/skills/content").first)
+        #expect(URLComponents(url: try #require(content.url), resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "name", value: "C++ notes"), URLQueryItem(name: "profile", value: "work team")])
+        let write = try #require(host.requests("/api/memory/write").first)
+        #expect(write.httpMethod == "POST")
+        let body = try JSONDecoder().decode(HermesJSON.self, from: #require(host.requestBodies("/api/memory/write").first))
+        #expect(body == .object(["section": .string("user"), "content": .string("hello")]))
+        host.set("/api/memory/write", MockReply(#"{"error":"too long"}"#, status: 400))
+        do {
+            _ = try await connection.data(.memoryWrite(section: .memory, content: "too long"))
+            Issue.record("Expected the server's length refusal")
+        } catch { #expect((error as? HermesError) == .rejected(400)) }
+        let params = try HermesCall.commandsCatalog(sessionID: "runtime").params(canonical: true)
+        #expect(params == ["session_id": .string("runtime")])
+    }
+
+    @Test func closingCancelsAQueuedReconnectAndHeartbeat() async throws {
+        let host = MockHTTP(.password)
+        let socket = ScriptedSocket(), factory = SocketFactory([socket])
+        let connection = try passwordConnection(host)
+        let gateway = connection.gateway(options: .init(socketFactory: { factory.make($0) }))
+        let session = HermesSession(gateway: gateway, profile: "work", storedKey: "stored")
+        _ = try await session.reconnect()
+        #expect(!gateway.isQuiescent)
+        let (events, continuation) = AsyncStream<Void>.makeStream()
+        session.onError = { _ in continuation.yield(()) }
+        await socket.cancel()
+        var iterator = events.makeAsyncIterator()
+        _ = await iterator.next()
+        #expect(session.hasReconnectTask)
+        session.close()
+        connection.retire()
+        #expect(!session.hasReconnectTask && gateway.isQuiescent)
+        continuation.finish()
+    }
+
     @Test func modelAndReasoningControlsMatchHermexCalls() throws {
         let effort = try HermesCall.configReasoning(sessionID: "runtime", profile: "work", effort: "high").params(canonical: true)
         #expect(effort == ["session_id": .string("runtime"), "profile": .string("work"), "scope": .string("session"),

@@ -5,6 +5,102 @@ import NemoHermes
 import Observation
 import UniformTypeIdentifiers
 
+/// A server-provided command or enabled skill; never mixed with Nemo's local tools.
+struct HermesSuggestion: Identifiable, Equatable {
+    let name: String
+    let description: String?
+    let skillName: String?
+    var id: String { name.lowercased() }
+
+    static func catalog(_ reply: HermesJSON, skills: HermesJSON) -> [Self] {
+        var result: [Self] = [], seen: Set<String> = []
+        let canon = reply["canon"].fields ?? [:]
+        for row in reply["pairs"].list ?? [] {
+            guard let cells = row.list, let raw = cells.first?.text, raw.hasPrefix("/"),
+                  let target = canon[raw]?.text, target.lowercased() == raw.lowercased() else { continue }
+            let name = String(raw.dropFirst())
+            guard valid(name), seen.insert(name.lowercased()).inserted else { continue }
+            result.append(Self(name: name, description: cells.dropFirst().first?.text, skillName: nil))
+        }
+        for row in skills.list ?? [] where row["enabled"].flag != false {
+            guard let raw = row["name"].text else { continue }
+            let name = slug(raw)
+            guard valid(name), seen.insert(name).inserted else { continue }
+            result.append(Self(name: name, description: row["description"].text, skillName: raw))
+        }
+        return result
+    }
+
+    static func matching(_ draft: String, in items: [Self]) -> [Self] {
+        guard draft.hasPrefix("/"), !draft.dropFirst().contains(where: \.isWhitespace) else { return [] }
+        let query = draft.dropFirst().lowercased()
+        if query.isEmpty { return Array(items.prefix(20)) }
+        func score(_ item: Self) -> Int? {
+            let name = item.name.lowercased(), label = item.skillName?.lowercased() ?? name
+            func field(_ text: String, base: Int, fuzzy: Bool) -> Int? {
+                if text == query { return base }
+                if text.hasPrefix(query) { return base + 2 }
+                if text.split(whereSeparator: { "-_/".contains($0) }).dropFirst().contains(where: { $0.hasPrefix(query) }) { return base + 4 }
+                if text.contains(query) { return base + 6 }
+                if fuzzy {
+                    var iterator = text.makeIterator()
+                    if query.allSatisfy({ char in
+                        while let next = iterator.next() { if next == char { return true } }
+                        return false
+                    }) { return base + 100 }
+                }
+                return nil
+            }
+            return [field(name, base: 0, fuzzy: true), field(label, base: 1, fuzzy: true),
+                    item.description.flatMap { field($0.lowercased(), base: 30, fuzzy: false) }].compactMap { $0 }.min()
+        }
+        var ranked: [(item: Self, score: Int)] = []
+        for item in items {
+            if let value = score(item) { ranked.append((item, value)) }
+        }
+        ranked.sort { left, right in
+            if left.score != right.score { return left.score < right.score }
+            return left.item.name.localizedCaseInsensitiveCompare(right.item.name) == .orderedAscending
+        }
+        return ranked.prefix(20).map { $0.item }
+    }
+
+    private static func valid(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains(where: \.isWhitespace)
+    }
+
+    private static func slug(_ name: String) -> String {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let words = lower.components(separatedBy: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "_"))).filter { !$0.isEmpty }.joined(separator: "-")
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-")
+        let filtered = String(String.UnicodeScalarView(words.unicodeScalars.filter { allowed.contains($0) }))
+        return filtered.split(separator: "-").joined(separator: "-")
+    }
+}
+
+struct HermesServerMemory: Equatable {
+    var agent: String
+    var user: String
+    var agentLimit: Int?
+    var userLimit: Int?
+
+    init(_ json: HermesJSON) throws {
+        guard let agent = json["memory"].text, let user = json["user"].text else { throw HermesError.unsupported }
+        self.agent = agent; self.user = user
+        agentLimit = json["memory_char_limit"].integer
+        userLimit = json["user_char_limit"].integer
+    }
+
+    func permits(_ content: String, section: HermesMemorySection) -> Bool {
+        let limit = section == .memory ? agentLimit : userLimit
+        return limit.map { content.unicodeScalars.count <= $0 } ?? true
+    }
+}
+
+struct HermesMemoryLimitError: LocalizedError {
+    var errorDescription: String? { "This is over the server's character limit. Shorten it before saving." }
+}
+
 struct HermesDraftFile: Identifiable, Sendable {
     let id = UUID()
     let name: String
@@ -80,6 +176,8 @@ final class HermesChatMode {
         self.mode = mode
     }
     func close() { closeRemote(); mode = .local }
+    /// Retire the socket without changing the selected mode; the window decides whether to resume.
+    func suspend() { if mode == .hermes { closeRemote() } }
 }
 
 @MainActor @Observable

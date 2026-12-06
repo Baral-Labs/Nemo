@@ -12,7 +12,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var launcherModel = LauncherModel(ranking: rankingStore)
     private(set) lazy var launcher = LauncherController(model: launcherModel)
     private lazy var settingsWindow = SettingsWindowController(model: launcherModel)
-    private lazy var chatWindow = ChatWindowController()
+    private var chatWindowStorage: ChatWindowController?
+    private var chatWindow: ChatWindowController {
+        if let chatWindowStorage { return chatWindowStorage }
+        let controller = ChatWindowController()
+        chatWindowStorage = controller
+        return controller
+    }
     private let quickAI = QuickAIScopeProvider()
     private let aiCommands = AICommandRunner()
     private let cursorAI = CursorAIController()
@@ -80,13 +86,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launcherModel.willShow = { [currencyRates] in
             currencyRates.refreshIfNeeded()
             ClipboardService.shared.updateMonitoring()
-            BrowserDataStore.shared.refreshIfNeeded()
+            if Preferences.bookmarksInRoot { BrowserDataStore.shared.refreshIfNeeded() }
             ScriptCommandStore.shared.refreshIfNeeded()
             ScreenshotIndexer.shared.rescan()
         }
         currencyRates.refreshIfNeeded()
         BrowserDataStore.shared.onChange { [weak self] in self?.publishItems() }
-        BrowserDataStore.shared.refreshIfNeeded(interval: 0)
+        if Preferences.bookmarksInRoot { BrowserDataStore.shared.refreshIfNeeded(interval: 0) }
         ScriptCommandStore.shared.onChange { [weak self] in self?.publishItems() }
         ScriptCommandStore.shared.refresh()
 
@@ -117,7 +123,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         ScheduledTasksService.shared.openTasksSettings = { [weak self] in self?.showSettings(pane: SettingsPane.tasks.rawValue) }
         ScheduledTasksService.shared.start()
-        MCPService.shared.start()
         ScreenshotIndexer.shared.start()
 
         FocusService.shared.openFocusSettings = { [weak self] in self?.showSettings(pane: SettingsPane.focus.rawValue) }
@@ -168,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         guard primaryInstance == nil else { return }
         if let quitMonitor { NSEvent.removeMonitor(quitMonitor) }
+        chatWindowStorage?.closeForTermination()
         ScheduledTasksService.shared.stop()
         MCPService.shared.shutDown()
         ScreenshotIndexer.shared.stop()
@@ -205,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Re-publishes root items after a setting that changes them.
     func rootItemsChanged() {
+        if Preferences.bookmarksInRoot { BrowserDataStore.shared.refreshIfNeeded(interval: 0) }
         publishItems()
     }
 

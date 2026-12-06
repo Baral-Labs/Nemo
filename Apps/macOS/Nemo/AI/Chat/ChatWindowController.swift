@@ -10,12 +10,18 @@ final class ChatWindowController: NSObject, NSWindowDelegate {
     private let store = ChatStore()
     private let hermes: HermesChatCoordinator
     private let mode: HermesChatMode
+    private var sleeping = false
+    private var suspendedSelection: (key: String, profile: String)?
+    private var windowIsOpen: Bool { window.map { $0.isVisible || $0.isMiniaturized } ?? false }
 
     override init() {
         let hermes = HermesChatCoordinator()
         self.hermes = hermes
         mode = HermesChatMode { hermes.close() }
         super.init()
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     /// Opens the window, selecting the saved chat `id` when given.
@@ -64,10 +70,33 @@ final class ChatWindowController: NSObject, NSWindowDelegate {
         if let window { AppPresence.shared.present(window) }
     }
 
-    func windowWillClose(_ notification: Notification) { mode.close() }
+    func windowWillClose(_ notification: Notification) { suspendedSelection = nil; mode.close() }
+
+    func closeForTermination() { suspendedSelection = nil; mode.close() }
+
+    @objc private func willSleep() {
+        sleeping = true
+        if mode.mode == .hermes, windowIsOpen,
+           let key = hermes.selectedKey, let profile = hermes.selectedProfile {
+            suspendedSelection = (key, profile)
+        } else { suspendedSelection = nil }
+        mode.suspend()
+    }
+
+    @objc private func didWake() {
+        sleeping = false
+        guard windowIsOpen, mode.mode == .hermes else { suspendedSelection = nil; return }
+        if let selection = suspendedSelection {
+            let id = HermesSidebarSession.identity(profile: selection.profile, key: selection.key)
+            hermes.selectedID = id; hermes.selectedKey = selection.key; hermes.selectedProfile = selection.profile
+            hermes.select(id)
+        }
+        suspendedSelection = nil
+        hermes.refresh()
+    }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        if mode.mode == .hermes { hermes.refresh() }
+        if !sleeping, mode.mode == .hermes { hermes.refresh() }
     }
 
     /// Opens the window, or closes it when it's already the key window (the Chat hotkey toggles).

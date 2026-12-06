@@ -86,6 +86,10 @@ private struct HermesChatDetail: View {
     @FocusState private var focused: Bool
     @State private var detailsPresented = false
     @State private var dropTargeted = false
+    @State private var dismissedDraft: String?
+    @State private var selectedSuggestion = 0
+    @State private var viewingSkill: HermesSuggestion?
+    @State private var showingMemory = false
     private var remote: HermesSessionController { coordinator.remote }
     private var running: Bool { remote.reducer?.isRunning == true }
     private var items: [HermesTranscriptEvent] {
@@ -93,6 +97,8 @@ private struct HermesChatDetail: View {
                                       inFlightUserID: remote.initialInFlightUserID)
     }
     private var canSend: Bool { coordinator.selectedID != nil && remote.state == .connected && !coordinator.busy && !coordinator.sending && !coordinator.preparingFiles && coordinator.readingFiles == 0 && !coordinator.gatheringContext }
+    private var suggestions: [HermesSuggestion] { HermesSuggestion.matching(coordinator.draft, in: remote.suggestions) }
+    private var showingSuggestions: Bool { !suggestions.isEmpty && dismissedDraft != coordinator.draft && canSend }
     private var selectedRow: HermesSidebarSession? {
         HermesSidebarModel.groups(rows: remote.sessions, projects: remote.projects, defaultProfile: remote.defaultProfile, search: "")
             .flatMap(\.sessions).first { $0.id == coordinator.selectedID }
@@ -167,6 +173,15 @@ private struct HermesChatDetail: View {
         }
         .toolbar {
             ToolbarItem(placement: .automatic) {
+                Menu("Hermes", systemImage: "ellipsis.circle") {
+                    Button("Hermes memory (on your server)…", systemImage: "brain") { showingMemory = true }
+                        .disabled(remote.state != .connected || coordinator.selectedID == nil)
+                    Button("Open in Dashboard", systemImage: "safari") {
+                        if let url = remote.dashboardURL { NSWorkspace.shared.open(url) }
+                    }.disabled(remote.dashboardURL == nil)
+                }.help("Hermes actions")
+            }
+            ToolbarItem(placement: .automatic) {
                 Button { detailsPresented.toggle() } label: { sessionBar }
                     .buttonStyle(.plain)
                     .help("Session details")
@@ -181,6 +196,9 @@ private struct HermesChatDetail: View {
         }
         .onAppear { focused = true }
         .onChange(of: coordinator.selectedID) { focused = true }
+        .onChange(of: coordinator.draft) { selectedSuggestion = 0; dismissedDraft = nil }
+        .sheet(isPresented: $showingMemory) { HermesMemorySheet(remote: remote) }
+        .sheet(item: $viewingSkill) { skill in HermesSkillSheet(remote: remote, skill: skill) }
     }
 
     private var composer: some View {
@@ -225,7 +243,10 @@ private struct HermesChatDetail: View {
             ChatInput(text: $coordinator.draft, focused: $focused, placeholder: running ? "Steer the current reply" : "Ask anything",
                       canSend: canSend && hasText, send: { coordinator.send(steer: running) },
                       cancelEdit: running ? { coordinator.stop() } : nil,
-                      queue: running ? { coordinator.queue() } : nil, pasteAttachments: pasteAttachments)
+                      queue: running ? { coordinator.queue() } : nil, pasteAttachments: pasteAttachments, handleKey: suggestionKey)
+                .popover(isPresented: Binding(get: { showingSuggestions }, set: { if !$0 { dismissedDraft = coordinator.draft } }), arrowEdge: .bottom) {
+                    suggestionList
+                }
             HStack {
                 Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(.borderless).help("Attach Files")
                     .disabled(!canSend)
@@ -269,6 +290,46 @@ private struct HermesChatDetail: View {
         .contentShape(shape).onTapGesture { focused = true }
         .frame(maxWidth: 760).padding(.horizontal, 24).padding(.bottom, 16).padding(.top, 8)
         .frame(maxWidth: .infinity)
+    }
+
+    private var suggestionList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, suggestion in
+                    HStack {
+                        Button { insert(suggestion) } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("/\(suggestion.name)").fontWeight(.medium)
+                                if let description = suggestion.description, !description.isEmpty {
+                                    Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        if suggestion.skillName != nil {
+                            Button("View Skill", systemImage: "info.circle") { viewingSkill = suggestion; dismissedDraft = coordinator.draft }
+                                .labelStyle(.iconOnly).buttonStyle(.borderless)
+                        }
+                    }.padding(6).background(index == selectedSuggestion ? Color.accentColor.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                }
+            }.padding(6)
+        }.frame(width: 350).frame(maxHeight: 280)
+    }
+
+    private func suggestionKey(_ key: UInt16) -> Bool {
+        guard showingSuggestions else { return false }
+        switch key {
+        case 125: selectedSuggestion = (selectedSuggestion + 1) % suggestions.count
+        case 126: selectedSuggestion = (selectedSuggestion + suggestions.count - 1) % suggestions.count
+        case 36, 76: insert(suggestions[min(selectedSuggestion, suggestions.count - 1)])
+        case 53: dismissedDraft = coordinator.draft
+        default: return false
+        }
+        return true
+    }
+
+    private func insert(_ suggestion: HermesSuggestion) {
+        coordinator.draft = "/\(suggestion.name) "
+        focused = true
     }
 
     private var sessionBar: some View {
@@ -381,6 +442,110 @@ private struct HermesChatDetail: View {
             coordinator.addFiles([(png, "Pasted image.png")]); return true
         }
         return false
+    }
+}
+
+private struct HermesSkillSheet: View {
+    let remote: HermesSessionController
+    let skill: HermesSuggestion
+    @Environment(\.dismiss) private var dismiss
+    @State private var content: String?
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(skill.skillName ?? skill.name).font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if let description = skill.description { Text(description).foregroundStyle(.secondary) }
+            Divider()
+            if let content {
+                ScrollView { MarkdownView(text: content).frame(maxWidth: .infinity, alignment: .leading) }
+            } else if let error { ContentUnavailableView("Skill unavailable", systemImage: "exclamationmark.triangle", description: Text(error)) }
+            else { ProgressView("Loading skill…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+        }
+        .padding(20).frame(minWidth: 480, minHeight: 360)
+        .task {
+            do { content = try await remote.skillContent(skill.skillName ?? skill.name) }
+            catch { self.error = HermesChatError.message(error) }
+        }
+    }
+}
+
+private struct HermesMemorySheet: View {
+    let remote: HermesSessionController
+    @Environment(\.dismiss) private var dismiss
+    @State private var memory: HermesServerMemory?
+    @State private var agent = ""
+    @State private var user = ""
+    @State private var section: HermesMemorySection = .memory
+    @State private var loading = false
+    @State private var saving = false
+    @State private var error: String?
+
+    private var draft: Binding<String> { section == .memory ? $agent : $user }
+    private var limit: Int? { section == .memory ? memory?.agentLimit : memory?.userLimit }
+    private var count: Int { draft.wrappedValue.unicodeScalars.count }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Hermes memory (on your server)").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text("Separate from Nemo's local memory. This editor uses the Dashboard's active profile.")
+                .font(.callout).foregroundStyle(.secondary)
+            if let memory {
+                Picker("Memory", selection: $section) {
+                    Text("Agent memory").tag(HermesMemorySection.memory)
+                    Text("User memory").tag(HermesMemorySection.user)
+                }.pickerStyle(.segmented)
+                TextEditor(text: draft).font(.system(.body, design: .monospaced))
+                    .border(Color(nsColor: .separatorColor))
+                HStack {
+                    Text(limit.map { "\(count.formatted()) / \($0.formatted()) characters" } ?? "\(count.formatted()) characters · Server limit not provided")
+                        .font(.caption).foregroundStyle(limit.map { count > $0 } == true ? Color.red : Color.secondary)
+                    Spacer()
+                    Button("Save") {
+                        let target = section, content = draft.wrappedValue
+                        Task { await save(memory, section: target, content: content) }
+                    }
+                        .buttonStyle(.borderedProminent).disabled(saving || !memory.permits(draft.wrappedValue, section: section))
+                }
+            } else if loading {
+                ProgressView("Loading memory…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("Memory unavailable", systemImage: "brain", description: Text(error ?? "This server does not provide editable memory through this connection."))
+                Button("Try Again") { Task { await load() } }
+            }
+            if memory != nil, let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
+        .padding(20).frame(minWidth: 520, minHeight: 400)
+        .task { await load() }
+    }
+
+    private func load() async {
+        loading = true; error = nil
+        defer { loading = false }
+        do {
+            let loaded = try await remote.loadMemory()
+            memory = loaded; agent = loaded.agent; user = loaded.user
+        } catch {
+            self.error = "This server does not provide editable memory through this connection. Check the Dashboard or try again."
+        }
+    }
+
+    private func save(_ memory: HermesServerMemory, section: HermesMemorySection, content: String) async {
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            try await remote.saveMemory(section: section, content: content, memory: memory)
+        } catch {
+            self.error = error is HermesMemoryLimitError ? error.localizedDescription : "Could not save memory. Check the server's character limit and try again."
+        }
     }
 }
 

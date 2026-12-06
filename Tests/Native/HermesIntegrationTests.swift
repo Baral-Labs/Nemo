@@ -70,6 +70,25 @@ import NemoHermes
         precondition(mutations[1]["params"]["expected_revision"].integer == 7)
         precondition(mutations[1]["params"]["expected_generation"].integer == 3)
         try await controller.openSession(key: "stored")
+        host.set("/api/profiles/active", MockReply(#"{"current":"work"}"#))
+        host.set("/api/memory", MockReply(#"{"memory":"agent","user":"person","memory_char_limit":5,"user_char_limit":10}"#))
+        host.set("/api/memory/write", MockReply(#"{"ok":true}"#))
+        let serverMemory = try await controller.loadMemory()
+        precondition(serverMemory.agent == "agent" && serverMemory.user == "person")
+        do {
+            try await controller.saveMemory(section: .memory, content: "123456", memory: serverMemory)
+            preconditionFailure("Over-limit memory was accepted")
+        } catch is HermesMemoryLimitError {}
+        precondition(host.requests("/api/memory/write").isEmpty)
+        try await controller.saveMemory(section: .user, content: "friend", memory: serverMemory)
+        precondition(host.requests("/api/memory/write").count == 1)
+        host.set("/api/profiles/active", MockReply(#"{"current":"another-profile"}"#))
+        do {
+            try await controller.saveMemory(section: .user, content: "friend", memory: serverMemory)
+            preconditionFailure("Memory write went to the wrong profile")
+        } catch HermesError.unsupported {}
+        precondition(host.requests("/api/memory/write").count == 1)
+        host.set("/api/profiles/active", MockReply(#"{"current":"work"}"#))
         let projectRequests = await socket.sent("projects.tree").count
         try await socket.emit(.object(["type": .string("sessions.changed"), "payload": .object([:])]))
         await socket.waitForSent("projects.tree", count: projectRequests + 1)
@@ -98,12 +117,13 @@ import NemoHermes
         precondition(clarify["params"]["answer"].text == "A")
         controller.close()
         await socket.waitForCancellation()
-        precondition(controller.state == .closed && controller.items.isEmpty && gateway.state == .closed)
+        precondition(controller.state == .closed && controller.items.isEmpty && gateway.state == .closed && gateway.isQuiescent)
         do { _ = try await controller.send("Do not send"); preconditionFailure("Closed controller sent a prompt") }
         catch HermesError.stale {}
         let sentPrompts = await socket.sent("prompt.submit")
         precondition(sentPrompts.count == 1)
 
+        try slashCatalogTests()
         sidebarAndScrollTests()
         queueAndContextTests()
         let queueSocket = ScriptedSocket(), queueFactory = SocketFactory([queueSocket])
@@ -183,7 +203,7 @@ import NemoHermes
         try await modeRemote.listSessions()
         mode.select(.local)
         await modeSocket.waitForCancellation()
-        precondition(modeGateway.state == .closed && modeRemote.state == .closed && mode.mode == .local)
+        precondition(modeGateway.state == .closed && modeGateway.isQuiescent && modeRemote.state == .closed && mode.mode == .local)
 
         let closeSocket = ScriptedSocket(), closeFactory = SocketFactory([closeSocket])
         let closeConnection = try HermesConnection(address: host.address,
@@ -197,7 +217,23 @@ import NemoHermes
         try await closeRemote.listSessions()
         windowMode.close()
         await closeSocket.waitForCancellation()
-        precondition(closeGateway.state == .closed && closeRemote.state == .closed && windowMode.mode == .local)
+        precondition(closeGateway.state == .closed && closeGateway.isQuiescent && closeRemote.state == .closed && windowMode.mode == .local)
+
+        let sleepSocket = ScriptedSocket(), sleepFactory = SocketFactory([sleepSocket])
+        let sleepConnection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        let sleepGateway = sleepConnection.gateway(options: .init(socketFactory: { sleepFactory.make($0) }))
+        let sleepRemote = HermesSessionController(settings: reloaded, connectionFactory: { sleepConnection })
+        let sleepCoordinator = HermesChatCoordinator(remote: sleepRemote)
+        let sleepMode = HermesChatMode { sleepCoordinator.close() }
+        sleepMode.select(.hermes)
+        try await sleepRemote.openSession(key: "stored")
+        sleepMode.suspend()
+        await sleepSocket.waitForCancellation()
+        precondition(sleepGateway.isQuiescent && sleepRemote.state == .closed && sleepMode.mode == .hermes)
+        sleepMode.close()
+        precondition(sleepGateway.isQuiescent && sleepMode.mode == .local)
 
         // A replayed turn is hidden only when every persisted row is in the HTTP history.
         let historyHost = MockHTTP(.password)
@@ -347,6 +383,18 @@ import NemoHermes
     private static func required<T>(_ value: T?) throws -> T {
         guard let value else { throw HermesError.unsupported }
         return value
+    }
+
+    private static func slashCatalogTests() throws {
+        let json = try JSONDecoder().decode(HermesJSON.self, from: Data(#"{"canon":{"/model":"/model","/m":"/model","/help":"/help"},"pairs":[["/model","Switch model"],["/m","alias"],["/help","Get help"]]}"#.utf8))
+        let skills = try JSONDecoder().decode(HermesJSON.self, from: Data(#"[{"name":"Web Search","enabled":true,"description":"Find pages"},{"name":"Hidden","enabled":false},{"name":"model","enabled":true}]"#.utf8))
+        let rows = HermesSuggestion.catalog(json, skills: skills)
+        precondition(rows.map(\.name) == ["model", "help", "web-search"])
+        precondition(HermesSuggestion.matching("/mod", in: rows).first?.name == "model")
+        precondition(HermesSuggestion.matching("/srch", in: rows).first?.name == "web-search")
+        precondition(HermesSuggestion.matching("/find", in: rows).first?.name == "web-search")
+        precondition(HermesSuggestion.matching("hi /m", in: rows).isEmpty)
+        precondition(HermesSuggestion.matching("/model extra", in: rows).isEmpty)
     }
 
     private static func sidebarAndScrollTests() {

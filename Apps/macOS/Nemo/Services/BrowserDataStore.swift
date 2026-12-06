@@ -18,6 +18,7 @@ final class BrowserDataStore {
     private var cache = BrowserDataCache()
     private var lastCheck = Date.distantPast
     private var loading: Task<Void, Never>?
+    var isLoading: Bool { loading != nil }
     private var accessRevision = 0
     private var observers: [@MainActor () -> Void] = []
     private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "Browser")
@@ -54,6 +55,7 @@ final class BrowserDataStore {
 
     /// Reloads if more than `interval` has passed and a browser's files changed.
     func refreshIfNeeded(interval: TimeInterval = 30) {
+        guard !Preferences.enabledBrowsers.isEmpty else { return }
         guard loading == nil, Date.now.timeIntervalSince(lastCheck) >= interval else { return }
         lastCheck = .now
         let revision = accessRevision
@@ -70,6 +72,7 @@ final class BrowserDataStore {
     }
 
     func accessChanged() {
+        let wasLoaded = isLoaded || loading != nil
         accessRevision += 1
         loading?.cancel()
         loading = nil
@@ -84,7 +87,7 @@ final class BrowserDataStore {
         itemsBuiltAt = .distantPast
         IconCache.shared.invalidateBrowserIcons()
         observers.forEach { $0() }
-        refreshIfNeeded(interval: 0)
+        if Preferences.bookmarksInRoot || wasLoaded { refreshIfNeeded(interval: 0) }
     }
 
     private func reload() async {

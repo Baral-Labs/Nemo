@@ -73,6 +73,13 @@ struct NativeInputTests {
         editor.cancelEdit = { cancellations += 1 }
         editor.keyDown(with: key(53))
         precondition(cancellations == 1)
+        var autocompleteKeys: [UInt16] = []
+        editor.handleKey = { code in autocompleteKeys.append(code); return [125, 126, 36, 53].contains(code) }
+        editor.keyDown(with: key(125))
+        editor.keyDown(with: key(126))
+        editor.keyDown(with: key(36))
+        editor.keyDown(with: key(53))
+        precondition(autocompleteKeys == [125, 126, 36, 53] && sends == 2 && cancellations == 1)
 
         for mailbox in MailMailbox.allCases {
             for query in [nil, "invoice \"2026\""] as [String?] {

@@ -147,6 +147,8 @@ final class AIConversation {
         task = Task { [weak self] in
             do {
                 if useTools {
+                    await MCPService.shared.start()
+                    guard !Task.isCancelled else { return }
                     let loop = AgentLoop(client: client, registry: AgentServices.activeRegistry(for: provider.kind),
                                          knownTools: AgentServices.registry,
                                          policy: AgentServices.policy, audit: AgentServices.audit)

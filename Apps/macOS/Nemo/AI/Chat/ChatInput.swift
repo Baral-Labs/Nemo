@@ -12,6 +12,7 @@ struct ChatInput: NSViewRepresentable {
     let cancelEdit: (() -> Void)?
     var queue: (() -> Void)? = nil
     var pasteAttachments: (() -> Bool)? = nil
+    var handleKey: ((UInt16) -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -61,6 +62,7 @@ struct ChatInput: NSViewRepresentable {
         editor.cancelEdit = cancelEdit
         editor.queue = queue
         editor.pasteAttachments = pasteAttachments
+        editor.handleKey = handleKey
         editor.needsDisplay = true
         if focused.wrappedValue, editor.window?.firstResponder !== editor {
             Task { @MainActor [weak editor, weak coordinator = context.coordinator] in
@@ -100,8 +102,11 @@ struct ChatInput: NSViewRepresentable {
         var onFocus: ((Bool) -> Void)?
         var queue: (() -> Void)?
         var pasteAttachments: (() -> Bool)?
+        var handleKey: ((UInt16) -> Bool)?
 
         override func keyDown(with event: NSEvent) {
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if modifiers.isEmpty, !hasMarkedText(), !event.isARepeat, handleKey?(event.keyCode) == true { return }
             if event.keyCode == 36 || event.keyCode == 76 {
                 let flags = event.modifierFlags
                 if let queue, canSend, !hasMarkedText(), !event.isARepeat,
