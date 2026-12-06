@@ -3,13 +3,13 @@ import os
 
 /// The wire protocol a provider speaks.
 public enum AIWireProtocol: Sendable {
-    case openAICompatible, anthropic, gemini, appleOnDevice, copilotACP
+    case openAICompatible, anthropic, gemini, appleOnDevice, copilotACP, claudeCLI, codexCLI
 }
 
 /// A kind of model provider. Users add one or more configured providers of each kind.
 public enum AIProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
     case openAI, anthropic, gemini, openRouter, nousResearch, groq, ollama, lmStudio, hermesAgent, openAICompatible
-    case appleOnDevice, githubCopilot
+    case appleOnDevice, githubCopilot, claudeSubscription, openAISubscription
 
     public var id: String { rawValue }
 
@@ -27,6 +27,8 @@ public enum AIProviderKind: String, Codable, Sendable, CaseIterable, Identifiabl
         case .openAICompatible: "OpenAI-compatible"
         case .appleOnDevice: "Apple Intelligence (on-device)"
         case .githubCopilot: "GitHub Copilot"
+        case .claudeSubscription: "Claude (Subscription)"
+        case .openAISubscription: "OpenAI (Subscription)"
         }
     }
 
@@ -36,6 +38,8 @@ public enum AIProviderKind: String, Codable, Sendable, CaseIterable, Identifiabl
         case .gemini: .gemini
         case .appleOnDevice: .appleOnDevice
         case .githubCopilot: .copilotACP
+        case .claudeSubscription: .claudeCLI
+        case .openAISubscription: .codexCLI
         default: .openAICompatible
         }
     }
@@ -51,18 +55,20 @@ public enum AIProviderKind: String, Codable, Sendable, CaseIterable, Identifiabl
         case .ollama: "http://localhost:11434/v1"
         case .lmStudio: "http://localhost:1234/v1"
         case .hermesAgent: "http://localhost:8642/v1"
-        case .openAICompatible, .appleOnDevice, .githubCopilot: ""
+        case .openAICompatible, .appleOnDevice, .githubCopilot, .claudeSubscription, .openAISubscription: ""
         }
     }
 
     public var requiresAPIKey: Bool {
         switch self {
-        case .ollama, .lmStudio, .openAICompatible, .appleOnDevice, .githubCopilot: false
+        case .ollama, .lmStudio, .openAICompatible, .appleOnDevice, .githubCopilot, .claudeSubscription, .openAISubscription: false
         default: true
         }
     }
 
-    public var usesAPIKey: Bool { self != .appleOnDevice && self != .githubCopilot }
+    /// Driven through a locally installed CLI that handles its own sign-in.
+    public var usesCLI: Bool { self == .githubCopilot || self == .claudeSubscription || self == .openAISubscription }
+    public var usesAPIKey: Bool { !isOnDevice && !usesCLI }
     public var hasEditableBaseURL: Bool { usesAPIKey }
     /// Data never leaves the Mac.
     public var isOnDevice: Bool { self == .appleOnDevice }
@@ -80,6 +86,7 @@ public enum AIProviderKind: String, Codable, Sendable, CaseIterable, Identifiabl
         switch self {
         case .appleOnDevice: "apple.intelligence"
         case .githubCopilot: "chevron.left.forwardslash.chevron.right"
+        case .claudeSubscription, .openAISubscription: "terminal"
         case .ollama, .lmStudio: "desktopcomputer"
         case .hermesAgent: "network"
         case .openAICompatible: "server.rack"
@@ -110,6 +117,8 @@ public enum AIProviderKind: String, Codable, Sendable, CaseIterable, Identifiabl
         case .nousResearch: ["Hermes-4-405B", "Hermes-4-70B"]
         case .hermesAgent: []
         case .appleOnDevice: [AppleOnDevice.modelID]
+        case .claudeSubscription: ["sonnet", "opus", "haiku"]
+        case .openAISubscription: ["gpt-5.3-codex", "gpt-5.4", "gpt-5.1-codex-mini"]
         default: []
         }
     }
@@ -378,6 +387,7 @@ public enum AIError: LocalizedError, Sendable, Equatable {
     case http(status: Int, message: String)
     case provider(String)
     case notSignedIn(String)
+    case rateLimited(String)
     case unavailable(String)
     case decoding(String)
 
@@ -388,6 +398,7 @@ public enum AIError: LocalizedError, Sendable, Equatable {
         case .http(let status, let message): message.isEmpty ? "The provider returned HTTP \(status)." : "HTTP \(status): \(message)"
         case .provider(let message): message
         case .notSignedIn(let message): message
+        case .rateLimited(let message): message
         case .unavailable(let message): message
         case .decoding(let message): "Couldn't read the provider's response: \(message)"
         }

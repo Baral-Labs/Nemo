@@ -50,7 +50,7 @@ final class AISettings {
         }
     }
 
-    /// First-run providers: Apple's on-device model and Copilot when they're available.
+    /// First-run providers: Apple's on-device model and any subscription CLIs that are installed.
     private static func initialConfiguration() -> AIConfiguration {
         var config = AIConfiguration()
         if AppleOnDevice.isAvailable {
@@ -58,6 +58,12 @@ final class AISettings {
         }
         if CopilotCLI.locate() != nil {
             config.add(AIProviderConfig(id: "copilot", kind: .githubCopilot))
+        }
+        if ClaudeCLI.locate() != nil {
+            config.add(AIProviderConfig(id: "claude-sub", kind: .claudeSubscription))
+        }
+        if CodexCLI.locate() != nil {
+            config.add(AIProviderConfig(id: "openai-sub", kind: .openAISubscription))
         }
         return config
     }

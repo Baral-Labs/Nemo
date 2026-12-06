@@ -454,7 +454,7 @@ public struct CopilotACPClient: AIClient {
 }
 
 /// Splits a byte stream into UTF-8 lines. Called serially from a pipe's readability handler.
-private final class LineSplitter: @unchecked Sendable {
+final class LineSplitter: @unchecked Sendable {
     private var buffer = Data()
     private let emit: @Sendable (String) -> Void
     private let lock = NSLock()
@@ -477,7 +477,7 @@ private final class LineSplitter: @unchecked Sendable {
 }
 
 /// Keeps the last few KB of stderr for error messages.
-private final class TailBuffer: @unchecked Sendable {
+final class TailBuffer: @unchecked Sendable {
     private var data = Data()
     private let lock = NSLock()
 

@@ -251,7 +251,7 @@ private struct QuickAITranscriptView: View {
 
     var body: some View {
         if !isConfigured {
-            placeholder(symbol: "key", title: "Set up AI", message: "Add a provider key or sign in to GitHub Copilot in Settings › AI, then press ↵.")
+            placeholder(symbol: "key", title: "Set up AI", message: "Add an API key or link a Claude, OpenAI or GitHub Copilot subscription in Settings › AI, then press ↵.")
         } else if conversation.isEmpty {
             placeholder(symbol: "sparkles", title: "Ask anything", message: "Type a question and press ↵. Using \(conversation.modelName).")
         } else {

@@ -208,7 +208,7 @@ extension AIProviderConfig {
     /// Prompts never leave this Mac: Apple's on-device model, or a server on a loopback address.
     public var runsOnThisMac: Bool {
         if kind.isOnDevice { return true }
-        guard kind != .githubCopilot, let url = resolvedBaseURL else { return false }
+        guard !kind.usesCLI, let url = resolvedBaseURL else { return false }
         return Self.isLoopback(url)
     }
 }

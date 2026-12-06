@@ -124,7 +124,7 @@ private struct ChatDetailView: View {
         VStack(spacing: 0) {
             if !isConfigured {
                 ChatPlaceholder(symbol: "key", title: "Set up AI",
-                                message: "Add a provider key or sign in to GitHub Copilot to start chatting.") {
+                                message: "Add an API key or link a Claude, OpenAI or GitHub Copilot subscription to start chatting.") {
                     Button("Open AI Settings") { openAISettings() }
                         .buttonStyle(.borderedProminent)
                 }

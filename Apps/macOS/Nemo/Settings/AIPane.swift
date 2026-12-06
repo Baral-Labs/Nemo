@@ -25,7 +25,7 @@ struct AISettingsView: View {
             Section {
                 EmptyView()
             } footer: {
-                SettingsFooter("Requests go straight from this Mac to the provider you choose; Nemo runs no server and keeps no telemetry. API keys are stored in the Keychain. Agent gateways run their own tools remotely, so prompts and attachments are sent to that endpoint. GitHub Copilot signs in through its CLI, so Nemo never sees your GitHub token.")
+                SettingsFooter("Requests go straight from this Mac to the provider you choose; Nemo runs no server and keeps no telemetry. API keys are stored in the Keychain. Agent gateways run their own tools remotely, so prompts and attachments are sent to that endpoint. Claude, OpenAI and GitHub Copilot subscriptions sign in through their official CLIs, so Nemo never sees your account tokens.")
             }
         }
         .onAppear {
@@ -140,7 +140,7 @@ struct AISettingsView: View {
                 }
             }
         } footer: {
-            SettingsFooter("Connect Hermes Agent Gateway or another OpenAI-compatible agent endpoint, use a hosted model provider, run models locally with Ollama or LM Studio, use Apple Intelligence on-device, or sign in to GitHub Copilot.")
+            SettingsFooter("Connect Hermes Agent Gateway or another OpenAI-compatible agent endpoint, use a hosted model provider, run models locally with Ollama or LM Studio, use Apple Intelligence on-device, or link a Claude, ChatGPT or GitHub Copilot subscription.")
         }
     }
 
@@ -239,7 +239,9 @@ private struct ProviderEditor: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if provider.kind == .githubCopilot { CopilotStatusView(provider: $provider) }
+            if let cli = SubscriptionCLI(kind: provider.kind) {
+                SubscriptionCLIStatusView(provider: $provider, cli: cli).id(provider.kind)
+            }
             if provider.kind == .appleOnDevice { appleStatus }
         } header: {
             Text(provider.name.isEmpty ? provider.kind.displayName : provider.name)
@@ -397,6 +399,9 @@ private struct ProviderEditor: View {
         if let network = error as? URLError, network.code == .cannotConnectToHost {
             return "Could not connect. Check the URL and port, and ensure the server is listening on that network address."
         }
+        if let aiError = error as? AIError, case .rateLimited(let message) = aiError, message.isEmpty {
+            return "You've reached your plan's usage limit. Try again later."
+        }
         return error.localizedDescription
     }
 
@@ -453,41 +458,105 @@ private struct ProviderEditor: View {
     }
 }
 
-// MARK: - Copilot
+// MARK: - Subscription CLIs
 
-private struct CopilotStatusView: View {
+/// A CLI that signs in to a subscription on its own, so Nemo never handles the account token.
+private struct SubscriptionCLI {
+    let name: String
+    let installURL: URL
+    let signInTitle: String
+    let caption: String?
+    let locate: (String?) -> URL?
+    let loginCommand: (URL) -> String
+    var accountStatus: (@Sendable (URL) async -> String)?
+    var afterSignIn: (@Sendable () async -> Void)?
+
+    init?(kind: AIProviderKind) {
+        switch kind {
+        case .githubCopilot:
+            name = "Copilot CLI"
+            installURL = CopilotCLI.installURL
+            signInTitle = "Sign In with GitHub…"
+            caption = nil
+            locate = { CopilotCLI.locate(override: $0) }
+            loginCommand = { CopilotCLI.loginCommand(executable: $0) }
+            afterSignIn = { await CopilotACPClient.resetConnections() }
+        case .claudeSubscription:
+            name = "Claude CLI"
+            installURL = ClaudeCLI.installURL
+            signInTitle = "Sign In with Claude…"
+            caption = "Uses your Claude subscription through Claude Code. Nemo still runs its own Mac tools and approvals."
+            locate = { ClaudeCLI.locate(override: $0) }
+            loginCommand = { ClaudeCLI.loginCommand(executable: $0) }
+            accountStatus = { executable in
+                guard let status = await ClaudeCLI.checkAuthStatus(executable: executable), status.loggedIn else {
+                    return "Not signed in"
+                }
+                return status.email ?? "Signed in"
+            }
+        case .openAISubscription:
+            name = "Codex CLI"
+            installURL = CodexCLI.installURL
+            signInTitle = "Sign In with ChatGPT…"
+            caption = "Uses your ChatGPT subscription through the OpenAI Codex CLI. Nemo still runs its own Mac tools and approvals."
+            locate = { CodexCLI.locate(override: $0) }
+            loginCommand = { CodexCLI.loginCommand(executable: $0) }
+        default:
+            return nil
+        }
+    }
+}
+
+private struct SubscriptionCLIStatusView: View {
     @Binding var provider: AIProviderConfig
+    let cli: SubscriptionCLI
     @State private var executable: URL?
     @State private var pathOverride = ""
+    @State private var account: String?
 
     var body: some View {
         Group {
             if let executable {
-                LabeledContent("Copilot CLI") {
+                LabeledContent(cli.name) {
                     Text((executable.path as NSString).abbreviatingWithTildeInPath)
                         .font(.system(.body, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
                 LabeledContent("Account") {
-                    Button("Sign In with GitHub…") {
-                        TerminalLauncher.run(command: CopilotCLI.loginCommand(executable: executable))
-                        Task { await CopilotACPClient.resetConnections() }
+                    if cli.accountStatus != nil {
+                        Text(account ?? "Checking…")
+                            .foregroundStyle(.secondary)
                     }
+                    Button(cli.signInTitle) { signIn(executable) }
                 }
             } else {
-                LabeledContent("Copilot CLI not found") {
-                    Link("Install…", destination: CopilotCLI.installURL)
+                LabeledContent("\(cli.name) not found") {
+                    Link("Install…", destination: cli.installURL)
                     Button("Check Again", action: locate)
                 }
             }
             TextField("CLI path (optional)", text: $pathOverride, prompt: Text("Auto-detect"))
                 .onSubmit(applyOverride)
                 .onChange(of: pathOverride) { applyOverride() }
+            if let caption = cli.caption {
+                Text(caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .onAppear {
             pathOverride = provider.executablePath ?? ""
             locate()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshAccount()
+        }
+    }
+
+    private func signIn(_ executable: URL) {
+        TerminalLauncher.run(command: cli.loginCommand(executable))
+        if let afterSignIn = cli.afterSignIn { Task { await afterSignIn() } }
+        refreshAccount()
     }
 
     private func applyOverride() {
@@ -497,7 +566,16 @@ private struct CopilotStatusView: View {
     }
 
     private func locate() {
-        executable = CopilotCLI.locate(override: provider.executablePath)
+        executable = cli.locate(provider.executablePath)
+        refreshAccount()
+    }
+
+    private func refreshAccount() {
+        guard let executable, let check = cli.accountStatus else { return }
+        Task {
+            let status = await check(executable)
+            if self.executable == executable { account = status }
+        }
     }
 }
 

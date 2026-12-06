@@ -58,6 +58,24 @@ public enum AIClientFactory {
             #else
             throw AIError.unavailable("GitHub Copilot is only available on macOS.")
             #endif
+        case .claudeCLI:
+            #if os(macOS)
+            guard let executable = ClaudeCLI.locate(override: config.executablePath) else {
+                throw AIError.unavailable("Install Claude Code (curl -fsSL https://claude.ai/install.sh | bash), then sign in from Settings › AI.")
+            }
+            return ClaudeCLIClient(executable: executable)
+            #else
+            throw AIError.unavailable("Claude (Subscription) is only available on macOS.")
+            #endif
+        case .codexCLI:
+            #if os(macOS)
+            guard let executable = CodexCLI.locate(override: config.executablePath) else {
+                throw AIError.unavailable("Install the OpenAI Codex CLI (npm i -g @openai/codex), then sign in from Settings › AI.")
+            }
+            return CodexCLIClient(executable: executable)
+            #else
+            throw AIError.unavailable("OpenAI (Subscription) is only available on macOS.")
+            #endif
         }
     }
 

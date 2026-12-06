@@ -1,6 +1,6 @@
 # Nemo — Roadmap
 
-> **Current status:** v1.0.3 (build 32) is current. Corrects the v1.0.2 ATS configuration so its HTTP exception is effective on supported macOS versions. Remote HTTP AI endpoints are allowed with a security warning, and Test Connection discovers a model if needed. Hermes is API-key-only. Includes the native launcher, search scopes, productivity built-ins, bring-your-own-key AI, Chat, agent tools, memory, scheduled tasks, MCP connectors, Safari profile link routing, and App Intents. iOS is Phase 9. To pick the project up on a new computer, see [RESUME.md](RESUME.md).
+> **Current status:** v1.1.0 (build 33) is current. Adds Claude (Subscription) and OpenAI (Subscription) providers through their official CLIs (`claude` and `codex`) with Nemo's loopback MCP tool bridge, plus the Nemo 2.0 roadmap. Includes the native launcher, search scopes, productivity built-ins, bring-your-own-key AI, Chat, agent tools, memory, scheduled tasks, MCP connectors, Safari profile link routing, and App Intents. iOS is Phase 9. To pick the project up on a new computer, see [RESUME.md](RESUME.md).
 
 ## Decisions (confirmed / recommended)
 - Company: **Baral Labs**. Product: **Nemo**.
@@ -243,6 +243,59 @@ Decide later whether to build these.
 4. Hyper key (Caps Lock → ⌃⌥⇧⌘): needs a low-level event tap or a HID remap; Karabiner-Elements already does it well.
 5. Browser actions for the agent (click/fill in pages) via a companion browser extension.
 
+## Nemo 2.0 — Native Hermes Desktop Client & Modular Architecture
+
+Nemo 2.0 turns the Chat window into a Mac-native client for the full Hermes Dashboard/Gateway protocol (rather than polishing an iPad Catalyst port), while keeping the always-on launcher lean and near-idle whenever Chat is closed. Existing local/direct-provider chats (`ChatStore` + `AIConversation`) and the stateless `/v1` remote-agent provider stay intact rather than being forced into the same storage schema as remote Hermes sessions.
+
+### Architectural boundaries
+- **New `NemoHermes` package target** inside `Packages/NemoCore` (macOS 14+ and iOS 17+): houses the pure-Foundation Hermes Dashboard/Gateway transport, auth, and protocol models, isolated from `NemoAI` and `NemoAgent` so it can also back the Phase 9 iOS app.
+- **Reuse Hermex's protocol core, not its UI:** lift and trim the pure-Foundation transport layer from Hermex (`HermesConnection`, `HermesGateway`, `HermesREST`, `HermesCall`, tolerant JSON decoding) rather than rewriting reconnect/replay edge cases from scratch. Keep Hermex's UIKit/SwiftData/Catalyst views out of Nemo. Hermex is MIT-licensed; carry attribution in `THIRD_PARTY_NOTICES.md`.
+- **Separate runtimes, separate storage:** local Nemo threads remain in `AI/chats.sqlite`; Hermes sessions stay server-owned and are accessed through `NemoHermes`.
+- **Chat-native in Nemo, dashboard-native on the web:** keep daily chat, session sync, thinking/tools, approvals, `clarify`, context chips, and light memory/skill helpers inside Nemo; link out to the Hermes web dashboard for heavy management screens instead of cloning the full dashboard.
+
+### 2.0a — `NemoHermes` transport & Hermes Server connection
+1. **Protocol layer:** port and trim `HermesConnection`, `HermesGateway`, `HermesREST`, and `HermesCall` into `NemoHermes`, stripping legacy `hermes-webui`, push relay, Bots rooms, and Screen/VNC routes. Pin against a tested `hermes-agent` commit and decode server payloads tolerantly.
+2. **Authentication & host identity:** store credentials in the macOS Keychain with support for password login (cookie session), browser PKCE OAuth (reusing Nemo's loopback OAuth receiver), open-localhost page tokens, and custom proxy headers (such as Cloudflare Access). Verify host `install_id` and server version compatibility on sign-in.
+3. **Shared persistent gateway:** maintain one WebSocket per server (or profile on a gateway Webapp) with ticketed upgrades, 15-second heartbeats, silence detection, single-flight 401 re-auth, and `replay_epoch` / `session.events_since` recovery so network drops reattach cleanly instead of duplicating prompts.
+4. **Settings clarity:** present **Hermes Server** (Dashboard URL + WebSocket for full sessions) clearly alongside the existing stateless **Hermes Agent Gateway (`/v1`)** provider used by Quick AI, Cursor AI, and AI commands, with an option later to route Quick AI through the configured Hermes Server.
+5. **Protocol verification first:** cover auth, ticketed upgrades, fence refusals, reconnect replay, and event decoding with fixture-backed unit tests in `NemoHermes` before wiring UI.
+
+### 2.0b — Native Hermes Chat mode & turn UX
+1. **Dual-mode Chat window:** add a Hermes mode behind `ChatWindowController` without modifying launcher callers or forcing remote session IDs into Nemo's local `ChatHistoryStore`.
+2. **Sessions & projects sidebar:** list Hermes sessions grouped by profile and Hermes project/workspace, with search, new/resume/rename/delete/fork, and live `sessions.changed` sync across devices.
+3. **Rich transcript & turn controls:** extend Nemo's existing `MarkdownView`, `ToolStepRow`, `ToolSteps`, `ToolApprovalCard`, and `ChatInput` with collapsible **Thinking** blocks, grouped tool-call cards (running, succeeded, failed), inline **`clarify`** prompt cards, remote tool approvals (with the Hermes server retaining execution authority), file/image attachments, and mid-turn **Stop**, **Steer**, and **Queue** controls.
+4. **Mac-native context chips:** keep Nemo's removable context chips (front app, selected text, current browser tab, screen OCR) working when sending prompts to Hermes.
+5. **Compact session bar:** show model, reasoning effort, profile, working folder/project, connection state, and live context-window/token usage in a compact header or popover rather than adding a permanent third column.
+6. **Streaming scroll policy:** follow streamed output only while the user is already near the bottom, without fighting manual scrollback.
+
+### 2.0c — Light Hermes extras & near-idle launcher hygiene
+1. **Skills & slash commands:** wire `/` slash-command and skill autocomplete into the Hermes composer (`commandsCatalog` / `skills`), plus an optional lightweight read-only skill viewer sheet.
+2. **Hermes Memory sheet:** add a compact viewer/editor sheet for Hermes agent and user memory, kept strictly separate from Nemo's local `AI/memory.json`.
+3. **Dashboard handoff:** provide an "Open in Dashboard" action from Chat for full analytics, Kanban, and server administration.
+4. **Clean socket teardown on close:** update `ChatWindowController` so closing the Hermes chat window cleanly disconnects `HermesGateway` and releases remote view/session state — no background heartbeats or socket activity while Chat is closed.
+5. **Launcher idle hygiene:** measure baseline idle CPU, wakeups, and RAM first, then gate Nemo's resident services (`MCPService`, `ScreenshotIndexer`, `ScheduledTasksService`, `FocusService`, `NextMeetingService`, `BrowserDataStore`) so nothing polls or runs unless enabled and non-empty (lazy-start MCP on first local-agent or scheduled run; zero timers when no schedules or focus sessions are active).
+
+### 2.0d — Claude & OpenAI subscription sign-in (no API key required)
+Let users link their existing Claude (Pro/Max) and OpenAI (ChatGPT Plus/Pro) subscriptions for Nemo's own Quick AI, Cursor AI, AI commands, local Chat, and scheduled tasks — following the same local-CLI architecture Nemo already uses for GitHub Copilot (`CopilotACPClient`), rather than scraping web cookies or mimicking private first-party OAuth clients.
+1. **Official CLI backends (macOS):**
+   - **Claude subscription:** integrate via the official `claude` CLI (streaming JSON protocol) authenticated with the user's own `claude login` session.
+   - **OpenAI subscription:** integrate via the official `codex` CLI (structured JSON / `app-server` stdio protocol) authenticated with the user's own `codex login` (ChatGPT) session.
+2. **Credential & config isolation:** sign-in stays inside each official CLI and macOS Keychain; Nemo never reads or copies raw subscription tokens. Run both CLIs with isolated Nemo working directories/configs (mirroring `CopilotCLI.isolatedHome`) so the user's personal CLI plugins, hooks, and MCP servers do not leak into Nemo sessions.
+3. **Tool & approval ownership:** disable each CLI's built-in file/shell tools and expose Nemo's own `AgentTool` registry over a private local MCP bridge (mirroring `CopilotToolBridge`), keeping Nemo's risk tiers, approvals, untrusted-content guard, and audit log intact.
+4. **Settings › AI UX:** add **Claude (Subscription)** and **OpenAI (Subscription)** provider options with CLI detection, install/login guidance, account status, live model selection, and clear rate-limit/quota errors when a subscription window is exhausted.
+5. **Native OAuth later:** only add direct in-app OAuth (needed for Phase 9 iOS) if Anthropic or OpenAI expose an officially supported third-party OAuth flow for consumer subscriptions.
+
+### 2.0e — Two-process split (go/no-go after 2.0c profiling)
+**Go/no-go gate:** build this only if 2.0c measurements still show undesirable idle RAM/CPU after closing Chat, or if independent Dock, `⌘Tab`, and `⌘Q` behavior for Chat justifies the added complexity.
+1. **Single-bundle, two-process layout:** embed **Nemo Chat** as a helper app inside `Nemo.app` (for example `Contents/Helpers/Nemo Chat.app`), keeping the lightweight launcher as the sole `SMAppService` Login Item so installation, signing, and Sparkle updates stay a single `/Applications/Nemo.app` bundle.
+2. **Process boundaries:** the launcher owns global hotkeys, the menu bar, the search panel, and lightweight scopes; `Nemo Chat` owns Hermes connections, transcripts, and heavy chat/MCP state. Quitting `Nemo Chat` with `⌘Q` drops Chat to 0% CPU and 0 MB RAM without quitting the launcher.
+3. **IPC & ownership contract:** keep `nemo://` owned solely by the launcher and forward chat/session requests to `Nemo Chat` over a small versioned IPC or app-to-app URL contract. Share credentials via a matching Team ID and Keychain access group, and explicitly assign ownership of scheduled tasks and notifications before splitting.
+
+### Out of scope for Nemo 2.0 (keep on the Hermes web dashboard or defer)
+- **Full Kanban board UI** (dispatcher controls, bulk actions, dependency editing, and the separate Kanban WebSocket). If Kanban enters Nemo later, start with a lightweight `kb` launcher scope for quick card lookup, creation, and unblocking.
+- **Multi-day Usage analytics charts** and weekly usage reports (live per-session context/token usage in Chat is enough for 2.0).
+- **Full Skills file editor**, **Bots rooms**, **Git diff/commit UI**, **Screen/VNC viewer**, mobile push, and voice/AV controls.
+
 ## Risks
 - Extension reconciler + API parity is the largest effort; stage it (List/Detail first).
 - Signing/hardened runtime for the bundled Node binary (JIT entitlement).
@@ -250,3 +303,8 @@ Decide later whether to build these.
 - Raycast trademark use.
 - Agent safety: prompt injection through mail/web/MCP content, over-broad tool access, scheduled tasks acting unattended — mitigated by risk tiers, approvals, untrusted-content rules and the audit log.
 - Apple Events/Accessibility automation is brittle across app versions; prefer EventKit, Contacts, Shortcuts and App Intents where possible.
+- Upstream Hermes Dashboard/Gateway protocol drift — mitigated by isolating `NemoHermes`, pinning against a tested `hermes-agent` commit, tolerant decoding, and fixture tests.
+- Two-Hermes-setup confusion (`/v1` API key vs. Dashboard WebSocket) and approval-authority boundaries — keep local vs. remote session ownership explicit in UI and storage.
+- License attribution when reusing MIT-licensed transport code from Hermex inside GPL-3.0 Nemo — document in `THIRD_PARTY_NOTICES.md`.
+- Subscription-backed providers (Claude/OpenAI): official CLI protocols and subscription usage policies can change without notice, and consumer subscriptions are not available via official third-party OAuth on iOS — mitigate by keeping adapters isolated behind `NemoAI`, relying strictly on official CLIs rather than unofficial token scraping, and keeping API-key providers first-class.
+- If 2.0e proceeds, cross-process IPC, Keychain access-group signing, and single-owner deep-link routing add operational complexity compared to single-process window teardown.
