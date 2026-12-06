@@ -28,6 +28,12 @@ test-native: build
 		Tests/Native/ChatInputTests.swift \
 		$(DERIVED)/Build/Products/Debug/NemoCore.o -lsqlite3 -o .build/native-input-tests
 	@trap 'rm -f .build/native-input-tests' EXIT; .build/native-input-tests
+	swiftc -swift-version 6 -parse-as-library -target "$$(uname -m)-apple-macos14.0" \
+		-I $(DERIVED)/Build/Products/Debug -I Packages/NemoCore/Sources/CSQLite \
+		Apps/macOS/Nemo/Services/HermesServerSettings.swift Apps/macOS/Nemo/AI/Hermes/HermesSessionController.swift \
+		Packages/NemoCore/Tests/NemoHermesTests/HermesTestSupport.swift Tests/Native/HermesIntegrationTests.swift \
+		$(DERIVED)/Build/Products/Debug/NemoHermes.o $(DERIVED)/Build/Products/Debug/NemoCore.o -lsqlite3 -o .build/native-hermes-tests
+	@trap 'rm -f .build/native-hermes-tests' EXIT; .build/native-hermes-tests
 
 test: test-core test-native
 

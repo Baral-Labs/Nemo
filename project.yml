@@ -29,6 +29,8 @@ targets:
         product: NemoAgent
       - package: NemoCore
         product: NemoMCP
+      - package: NemoCore
+        product: NemoHermes
       - package: KeyboardShortcuts
     info:
       path: Apps/macOS/Nemo/Info.plist

@@ -1,0 +1,15 @@
+[
+  {"session_id":"runtime","seq":1,"type":"message.start","payload":{}},
+  {"session_id":"runtime","seq":2,"type":"reasoning.delta","payload":{"text":"Thinking"}},
+  {"session_id":"runtime","seq":3,"type":"reasoning.delta","payload":{"text":" it through"}},
+  {"session_id":"runtime","seq":4,"type":"message.delta","payload":{"text":"Hello"}},
+  {"session_id":"runtime","seq":5,"type":"message.delta","payload":{"text":" there"}},
+  {"session_id":"runtime","seq":6,"type":"tool.start","payload":{"tool_id":"t1","name":"terminal","args":{"command":"pwd"}}},
+  {"session_id":"runtime","seq":7,"type":"tool.complete","payload":{"tool_id":"t1","name":"terminal","result":"/workspace"}},
+  {"session_id":"runtime","seq":8,"type":"approval.request","execution_generation":3,"payload":{"prompt_id":"a1","command":"pwd","description":"Run command"}},
+  {"session_id":"runtime","seq":9,"type":"approval.settled","payload":{"prompt_id":"a1"}},
+  {"session_id":"runtime","seq":10,"type":"clarify.request","execution_generation":3,"payload":{"prompt_id":"c1","question":"Which one?","choices_offered":["A","B"]}},
+  {"session_id":"runtime","seq":11,"type":"session.usage","payload":{"usage":{"context_used":20,"context_max":100,"input":12,"output":8}}},
+  {"session_id":"runtime","seq":12,"type":"future.event","payload":{"text":"ignored"}},
+  {"session_id":"runtime","seq":13,"type":"message.complete","execution_generation":3,"payload":{"status":"interrupted","text":"Hello there"}}
+]

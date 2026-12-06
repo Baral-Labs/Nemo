@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "NemoAgent", dependencies: ["NemoAI", "NemoCore"]),
         .target(name: "NemoMCP", dependencies: ["NemoAgent", "NemoAI", "NemoCore"]),
         .testTarget(name: "NemoCoreTests", dependencies: ["NemoCore"]),
-        .testTarget(name: "NemoHermesTests", dependencies: ["NemoHermes"]),
+        .testTarget(name: "NemoHermesTests", dependencies: ["NemoHermes"], resources: [.process("Fixtures")]),
         .testTarget(name: "NemoAITests", dependencies: ["NemoAI"]),
         .testTarget(name: "NemoAgentTests", dependencies: ["NemoAgent"]),
         .testTarget(name: "NemoMCPTests", dependencies: ["NemoMCP"]),

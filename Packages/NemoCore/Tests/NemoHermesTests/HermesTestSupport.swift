@@ -7,6 +7,7 @@ final class MemoryCredentials: HermesCredentialStore, @unchecked Sendable {
     private var values: [String: String] = [:]
     func string(for account: String) throws -> String? { lock.withLock { values[account] } }
     func set(_ value: String?, for account: String) throws { lock.withLock { values[account] = value } }
+    func accounts() -> Set<String> { lock.withLock { Set(values.keys) } }
 }
 
 struct MockReply: Sendable {
@@ -78,6 +79,7 @@ final class MockHTTP: @unchecked Sendable {
             case "/api/auth/me": return ([client], MockReply(#"{"provider":"basic"}"#))
             case "", "/": return ([client], MockReply(#"<script>window.__HERMES_SESSION_TOKEN__ = "page-secret"</script>"#))
             case "/api/auth/ws-ticket", "/api/webapp/socket-ticket": return ([client], MockReply(#"{"ticket":"ticket-fixture"}"#))
+            case "/api/sessions": return ([client], MockReply(#"{"sessions":[{"id":"stored"}]}"#))
             default: return ([client], MockReply("{}"))
             }
         }
@@ -120,15 +122,21 @@ actor ScriptedSocket: HermesSocket {
     private var closed = false
     private var frames: [HermesJSON] = []
     private var sentWaiters: [(String, CheckedContinuation<Void, Never>)] = []
+    private var cancellationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var receiveWaiters: [CheckedContinuation<Void, Never>] = []
+    private var didReceive = false
     var replayLatest = 0
     var replayEvents: [HermesJSON] = []
     var beforeReplay: [HermesJSON] = []
     var requireSnapshot = false
     var refusalMethod: String?
-    let sessionEpoch = "session-epoch"
+    let sessionEpoch: String
 
-    init() {
-        queue = [.string(#"{"method":"event","params":{"type":"gateway.ready","payload":{"replay_epoch":"socket-epoch","session_authority":true}}}"#)]
+    init(ready: Bool = true, canonical: Bool = true) {
+        sessionEpoch = canonical ? "session-epoch" : "socket-epoch"
+        if ready {
+            queue = [.string(#"{"method":"event","params":{"type":"gateway.ready","payload":{"replay_epoch":"socket-epoch","session_authority":\#(canonical)}}}"#)]
+        }
     }
 
     func setReplay(latest: Int, events: [HermesJSON] = [], requireSnapshot: Bool = false) {
@@ -141,11 +149,26 @@ actor ScriptedSocket: HermesSocket {
         if frames.contains(where: { $0["method"].text == method }) { return }
         await withCheckedContinuation { sentWaiters.append((method, $0)) }
     }
+    func waitForCancellation() async {
+        if closed { return }
+        await withCheckedContinuation { cancellationWaiters.append($0) }
+    }
+    func waitForReceive() async {
+        if didReceive { return }
+        await withCheckedContinuation { receiveWaiters.append($0) }
+    }
     func emit(_ params: HermesJSON) throws {
         try enqueue(.object(["method": .string("event"), "params": params]))
     }
+    func emitRequest(id: String, method: String, sessionID: String) throws {
+        try enqueue(.object(["id": .string(id), "method": .string(method),
+                             "params": .object(["session_id": .string(sessionID)])]))
+    }
 
     func receive() async throws -> URLSessionWebSocketTask.Message {
+        didReceive = true
+        let waiters = receiveWaiters; receiveWaiters = []
+        for waiter in waiters { waiter.resume() }
         if !queue.isEmpty { return queue.removeFirst() }
         if closed { throw HermesError.transport }
         return try await withCheckedThrowingContinuation { waiter = $0 }
@@ -174,6 +197,10 @@ actor ScriptedSocket: HermesSocket {
         }
         let result: HermesJSON
         switch method {
+        case "session.list":
+            result = .object(["sessions": .array([.object(["id": .string("stored")])])])
+        case "approval.respond": result = .object(["resolved": .number(1), "status": .string("resolved")])
+        case "request.answer": result = .object(["status": .string("ok")])
         case "session.resume":
             result = .object(["session_id": .string("runtime"), "stored_session_id": .string("stored"),
                               "replay_epoch": .string(sessionEpoch), "subscription_id": .string("sub"),
@@ -191,6 +218,8 @@ actor ScriptedSocket: HermesSocket {
 
     func cancel() async {
         closed = true
+        let waiters = cancellationWaiters; cancellationWaiters = []
+        for waiter in waiters { waiter.resume() }
         if let waiter { self.waiter = nil; waiter.resume(throwing: HermesError.transport) }
     }
     private func enqueue(_ frame: HermesJSON) throws {
