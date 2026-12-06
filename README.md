@@ -2,7 +2,7 @@
 
 Nemo is a native macOS launcher and AI assistant from [Baral Labs](https://baral-labs.com). Search your Mac, run commands, use AI models you choose, and let an agent perform tasks with your approval. Built with Swift, SwiftUI and AppKit.
 
-**Current release:** v1.0.3 · macOS 14 Sonoma or later · GPL-3.0
+**Current release:** v1.1.0 · macOS 14 Sonoma or later · GPL-3.0
 
 [All features](https://baral-labs.com/nemo/features/) · [Latest release](https://github.com/Baral-Labs/Nemo/releases/latest) · [Roadmap](docs/ROADMAP.md)
 

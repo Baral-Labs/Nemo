@@ -127,7 +127,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .dictionary: ["dictionary", "define", "definition", "def", "word", "meaning", "lookup", "thesaurus"]
         case .scripts: ["script", "shortcuts", "raycast", "folder"]
         case .aliases: ["alias", "rename", "nickname"]
-        case .ai: ["ai", "model", "openai", "anthropic", "claude", "gemini", "copilot", "github", "ollama", "lm studio", "openrouter", "groq", "hermes", "nous", "apple intelligence", "api key", "chat", "llm"]
+        case .ai: ["ai", "model", "openai", "anthropic", "claude", "codex", "chatgpt", "subscription", "gemini", "copilot", "github", "ollama", "lm studio", "openrouter", "groq", "hermes", "nous", "apple intelligence", "api key", "chat", "llm"]
         case .connectors: ["mcp", "connector", "server", "model context protocol", "integration", "plugin", "tools", "stdio", "remote"]
         case .tasks: ["schedule", "cron", "automation", "recurring", "daily", "weekly", "agent", "task", "background", "repeat"]
         case .focus: ["focus", "timer", "block", "distraction", "pomodoro", "website", "apps", "meeting", "calendar", "menu bar", "countdown", "join", "zoom"]
