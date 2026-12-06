@@ -7,6 +7,14 @@ private enum HermesSessionActionError: LocalizedError {
     var errorDescription: String? { "This session is still replying. Stop it before deleting it." }
 }
 
+struct HermesModelOption: Identifiable, Equatable {
+    let id: String
+    let provider: String
+    let allowsReasoning: Bool
+    let canDisableReasoning: Bool
+    var identity: String { provider + "\u{1f}" + id }
+}
+
 /// A window-scoped remote session. Closing it retires the entire connection;
 /// it never owns or changes Nemo's local chat history.
 @MainActor @Observable
@@ -24,13 +32,20 @@ final class HermesSessionController {
     private(set) var lastError: Error?
     private(set) var reducer: HermesTurnReducer?
     private(set) var initialInFlightUserID: String?
+    private(set) var modelOptions: [HermesModelOption] = []
+    @ObservationIgnored var onTurnChange: (@MainActor () -> Void)?
     var items: [HermesTranscriptEvent] { reducer?.items ?? [] }
     var displayItems: [HermesTranscriptEvent] {
         guard let rows = history?["messages"].list else { return items }
         let rowIDs = Set(rows.compactMap { $0["id"].integer ?? $0["row_id"].integer })
         let represented = initialReplayTurns.filter { $0.rowIDs.isSubset(of: rowIDs) }
             .reduce(into: Set<String>()) { $0.formUnion($1.eventIDs) }
-        return items.filter { !represented.contains($0.id) }
+        return items.filter {
+            switch $0.kind {
+            case .approval, .clarify: return true
+            default: return !represented.contains($0.id)
+            }
+        }
     }
     var usage: HermesUsage? { reducer?.usage }
 
@@ -46,6 +61,7 @@ final class HermesSessionController {
     @ObservationIgnored private var listObservers: [ObjectIdentifier: (gateway: HermesGateway, id: UUID)] = [:]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     private var refreshAgain = false
+    private var modelOptionsRevision = 0
 
     init(settings: HermesServerSettings = .shared, connectionFactory: (() throws -> HermesConnection)? = nil) {
         self.settings = settings
@@ -200,7 +216,8 @@ final class HermesSessionController {
         let owner = generation
         session?.close()
         session = nil; sessionGateway = nil
-        reducer = nil; snapshot = nil; history = nil; historyError = nil; serverRequests = []; lastError = nil
+        reducer = nil; snapshot = nil; history = nil; historyError = nil; serverRequests = []; modelOptions = []; lastError = nil
+        modelOptionsRevision += 1
         initialReplayTurns = []
         initialInFlightUserID = nil
         state = .connecting
@@ -216,12 +233,17 @@ final class HermesSessionController {
                     if !self.serverRequests.contains(where: { $0["id"].text == frame["id"].text }) {
                         self.serverRequests.append(frame)
                     }
-                } else {
-                    if frame["type"].text == "request.cancel", let id = frame["payload"]["id"].text {
-                        self.serverRequests.removeAll { $0["id"].text == id }
+                    let method = frame["method"].text
+                    if method == "approval" || method == "clarify" {
+                        let params = frame["params"]
+                        let id = method == "approval" ? (params["request_id"].text ?? frame["id"].text) : frame["id"].text
+                        if let id { self.reducer?.addRequest(id: id, approval: method == "approval", payload: params,
+                                                             generation: params["execution_generation"].integer) }
                     }
-                    self.reducer?.apply(frame)
+                } else {
+                    self.applyEvent(frame)
                 }
+                self.onTurnChange?()
             }
             current.onError = { [weak self, weak current] error in
                 guard let self, let current, self.session === current else { return }
@@ -242,6 +264,9 @@ final class HermesSessionController {
                 if recovery.reset { self.adoptReplayBoundary(recovery) }
                 self.lastError = nil
                 self.state = .connected
+                self.restorePending(session: current)
+                self.refreshModelOptions(session: current)
+                self.onTurnChange?()
             }
             let recovery = try await current.reconnect()
             try check(owner)
@@ -249,6 +274,9 @@ final class HermesSessionController {
             apply(recovery, session: current)
             adoptReplayBoundary(recovery)
             state = .connected
+            await loadPending(session: current)
+            try check(owner)
+            refreshModelOptions(session: current)
 
             // History and live events stay separate: a snapshot may overlap the replay.
             do {
@@ -274,12 +302,12 @@ final class HermesSessionController {
         }
     }
 
-    @discardableResult func send(_ text: String) async throws -> HermesJSON {
+    @discardableResult func send(_ text: String, images: [HermesCall.Image] = []) async throws -> HermesJSON {
         let (session, runtime) = try activeSession()
         // Record before dispatch: an error can mean the server received the prompt.
         reducer?.appendUser(text)
         reducer?.markSubmitted()
-        do { return try await session.call(.promptSubmit(sessionID: runtime, text: text, fence: session.fence)) }
+        do { return try await session.call(.promptSubmit(sessionID: runtime, text: text, fence: session.fence, images: images)) }
         catch {
             if self.session === session, error is HermesFenceRefusal || (error as? HermesError).map({
                 if case .rejected = $0 { return true }; return false
@@ -303,9 +331,8 @@ final class HermesSessionController {
         let (session, runtime) = try activeSession()
         guard let gateway = sessionGateway else { throw HermesError.stale }
         let fence: HermesCall.Fence?
-        if gateway.speaksCanonicalProtocol {
-            guard let request = request(id: id, approval: true), !request.settled,
-                  let generation = request.generation else { throw HermesError.stale }
+        if gateway.speaksCanonicalProtocol, let request = request(id: id, approval: true), let generation = request.generation {
+            guard !request.settled else { throw HermesError.stale }
             fence = .init(profile: session.profile, generation: generation)
         } else {
             guard request(id: id, approval: true).map({ !$0.settled }) == true || hasServerRequest(id) else {
@@ -314,8 +341,18 @@ final class HermesSessionController {
             fence = nil
         }
         let reply = try await session.call(.approvalRespond(sessionID: runtime, requestID: id, choice: choice, fence: fence))
-        if self.session === session, !gateway.speaksCanonicalProtocol, reply["resolved"].integer != nil {
-            serverRequests.removeAll { $0["id"].text == id }
+        if self.session === session {
+            let status = reply["status"].text
+            if status == "resolved" || (fence == nil && (reply["resolved"].integer ?? 0) > 0) {
+                reducer?.settleRequest(id: id, approval: true, outcome: choice.rawValue)
+            } else if status == "already_resolved" || (fence == nil && reply["resolved"].integer == 0) {
+                reducer?.settleRequest(id: id, approval: true)
+            }
+            if status == "resolved" || status == "already_resolved" || reply["resolved"].integer != nil {
+                serverRequests.removeAll { $0["id"].text == id || $0["params"]["request_id"].text == id }
+            } else {
+                throw HermesError.unsupported
+            }
         }
         return reply
     }
@@ -323,18 +360,34 @@ final class HermesSessionController {
     @discardableResult func answerClarification(id: String, answer: String) async throws -> HermesJSON {
         let (session, runtime) = try activeSession()
         guard let gateway = sessionGateway else { throw HermesError.stale }
-        if gateway.speaksCanonicalProtocol {
-            guard let request = request(id: id, approval: false), !request.settled,
-                  let generation = request.generation else { throw HermesError.stale }
-            return try await session.call(.clarifyRespond(sessionID: runtime, promptID: id, answer: answer,
-                                                          fence: .init(profile: session.profile, generation: generation)))
+        if gateway.speaksCanonicalProtocol, let request = request(id: id, approval: false), let generation = request.generation {
+            guard !request.settled else { throw HermesError.stale }
+            let reply = try await session.call(.clarifyRespond(sessionID: runtime, promptID: id, answer: answer,
+                                                              fence: .init(profile: session.profile, generation: generation)))
+            if self.session === session, ["resolved", "already_resolved"].contains(reply["status"].text ?? "") {
+                reducer?.settleRequest(id: id, approval: false, outcome: reply["status"].text == "resolved" ? answer : nil)
+            } else if self.session === session {
+                throw HermesError.unsupported
+            }
+            return reply
         }
         guard request(id: id, approval: false).map({ !$0.settled }) == true || hasServerRequest(id) else {
             throw HermesError.stale
         }
+        if gateway.speaksCanonicalProtocol {
+            guard hasServerRequest(id) else { throw HermesError.stale }
+            try await gateway.respond(to: id, result: HermesCall.RequestAnswer.answer(answer).json)
+            guard self.session === session else { throw HermesError.stale }
+            serverRequests.removeAll { $0["id"].text == id }
+            reducer?.settleRequest(id: id, approval: false, outcome: answer)
+            return .object(["status": .string("ok")])
+        }
         let reply = try await session.call(.requestAnswer(id: id, result: .answer(answer)))
         if self.session === session, ["ok", "expired"].contains(reply["status"].text ?? "") {
             serverRequests.removeAll { $0["id"].text == id }
+            reducer?.settleRequest(id: id, approval: false, outcome: reply["status"].text == "ok" ? answer : nil)
+        } else if self.session === session {
+            throw HermesError.unsupported
         }
         return reply
     }
@@ -354,6 +407,88 @@ final class HermesSessionController {
         }
     }
 
+    func answerQuestions(id: String, answers: [(id: String, answer: String)]) async throws {
+        let (session, _) = try activeSession()
+        guard hasServerRequest(id), !answers.isEmpty else { throw HermesError.stale }
+        for answer in answers {
+            let reply = try await session.call(.clarifyLock(requestID: id, questionID: answer.id, answer: answer.answer))
+            guard self.session === session else { throw HermesError.stale }
+            if reply["status"].text == "expired" {
+                reducer?.settleRequest(id: id, approval: false)
+                serverRequests.removeAll { $0["id"].text == id }
+                return
+            } else if reply["status"].text == "ok", let remaining = reply["remaining"].list {
+                if remaining.isEmpty {
+                    reducer?.settleRequest(id: id, approval: false, outcome: answers.map(\.answer).joined(separator: "; "))
+                    serverRequests.removeAll { $0["id"].text == id }
+                    return
+                }
+            } else { throw HermesError.unsupported }
+        }
+    }
+
+    func setReasoning(_ effort: String) async throws {
+        let (session, runtime) = try activeSession()
+        let reply = try await session.call(.configReasoning(sessionID: runtime, profile: session.profile, effort: effort))
+        guard self.session === session, reply["key"].text == "reasoning", reply["value"].text == effort else { throw HermesError.unsupported }
+        reducer?.setReasoningEffort(effort)
+    }
+
+    func setModel(_ option: HermesModelOption, confirmation: String? = nil, legacyConfirmed: Bool = false) async throws -> HermesJSON {
+        let (session, runtime) = try activeSession()
+        guard modelOptions.contains(option), let gateway = sessionGateway else { throw HermesError.stale }
+        let reply: HermesJSON
+        if gateway.speaksCanonicalProtocol {
+            guard let revision = session.revision else { throw HermesError.stale }
+            reply = try await session.call(.mutateModel(profile: session.profile, runtime: runtime, revision: revision,
+                generation: session.executionGeneration, model: option.id, provider: option.provider, confirm: confirmation))
+            guard reply["operation"].text == "model" || reply["status"].text == "confirmation_required" else { throw HermesError.unsupported }
+            if reply["status"].text == "confirmation_required" {
+                guard let token = reply["confirm"].text, !token.isEmpty else { throw HermesError.unsupported }
+            }
+        } else {
+            func safe(_ value: String) -> Bool {
+                !value.isEmpty && !value.contains(where: { $0.isWhitespace }) && !value.contains("--") && !value.contains(where: { "‒–—―".contains($0) })
+            }
+            guard safe(option.id), safe(option.provider) else { throw HermesError.unsupported }
+            let value = "\(option.id) --provider \(option.provider) --session"
+            reply = try await session.call(.configModel(sessionID: runtime, profile: session.profile, value: value, confirm: legacyConfirmed))
+            guard reply["key"].text == "model", reply["scope"].text == "session", reply["value"].text != nil,
+                  reply["confirm_required"].flag != nil else { throw HermesError.unsupported }
+        }
+        guard self.session === session else { throw HermesError.stale }
+        if gateway.speaksCanonicalProtocol { session.adoptMutation(reply) }
+        if reply["status"].text != "confirmation_required", reply["confirm_required"].flag != true { refreshModelOptions(session: session) }
+        return reply
+    }
+
+    /// Uploads use the authenticated Dashboard image endpoint and file.attach RPC used by Hermex.
+    func upload(data: Data, name: String, mime: String, image: Bool) async throws -> (reference: String?, image: HermesCall.Image?) {
+        let (session, runtime) = try activeSession()
+        guard let connection else { throw HermesError.stale }
+        let dataURL = "data:\(mime);base64," + data.base64EncodedString()
+        let reply: HermesJSON
+        if image {
+            let bytes = try await connection.data(.uploadImage(profile: session.profile, filename: name, dataURL: dataURL))
+            reply = try JSONDecoder().decode(HermesJSON.self, from: bytes)
+        } else {
+            reply = try await session.call(.fileAttach(sessionID: runtime, name: UUID().uuidString + "-" + name, dataURL: dataURL))
+        }
+        guard self.session === session, session.isConnected else { throw HermesError.stale }
+        guard let path = reply["path"].text, (path.hasPrefix("/") || path.wholeMatch(of: /[A-Za-z]:[\\\/].*/) != nil),
+              !path.contains("\n"), !path.contains("\r"), !path.contains("\0") else { throw HermesError.unsupported }
+        if image {
+            guard reply["ok"].flag == true else { throw HermesError.unsupported }
+            let uploaded = HermesCall.Image(path: path, mime: reply["mime_type"].text ?? mime)
+            if sessionGateway?.speaksCanonicalProtocol == true { return (nil, uploaded) }
+            let filename = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path
+            return ("[The user attached an image: \(filename)]\n[Examine it with the vision_analyze tool using image_url: \(path)]", nil)
+        }
+        guard reply["attached"].flag == true, let reference = reply["ref_text"].text,
+              reference.hasPrefix("@file:"), !reference.contains("\n"), !reference.contains("\r") else { throw HermesError.unsupported }
+        return (reference, nil)
+    }
+
     func close() {
         generation += 1
         refreshTask?.cancel(); refreshTask = nil; refreshAgain = false
@@ -361,7 +496,8 @@ final class HermesSessionController {
         if let settingsObserver { settings.removeObserver(settingsObserver); self.settingsObserver = nil }
         session?.close(); session = nil; sessionGateway = nil
         connection?.retire(); connection = nil; connectionConfiguration = nil
-        sessions = []; projects = .null; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; lastError = nil
+        sessions = []; projects = .null; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; modelOptions = []; lastError = nil
+        modelOptionsRevision += 1
         initialReplayTurns = []
         initialInFlightUserID = nil
         state = .closed
@@ -392,8 +528,99 @@ final class HermesSessionController {
             reducer = HermesTurnReducer(sessionID: runtime, storedSessionID: key)
         }
         snapshot = recovery.snapshot
-        for event in recovery.replayedEvents + recovery.bufferedEvents { reducer?.apply(event) }
-        if recovery.reset { reducer?.restoreInFlight(from: recovery.snapshot) }
+        for event in recovery.replayedEvents { applyEvent(event) }
+        reducer?.restoreInFlight(from: recovery.snapshot)
+        restoreSnapshotRequests(recovery.snapshot, runtime: runtime)
+        for event in recovery.bufferedEvents { applyEvent(event) }
+        restoreServerRequests()
+    }
+
+    private func applyEvent(_ frame: HermesJSON) {
+        if frame["type"].text == "request.cancel", let id = frame["payload"]["id"].text {
+            let approvalID = serverRequests.first { $0["id"].text == id }?["params"]["request_id"].text ?? id
+            serverRequests.removeAll { $0["id"].text == id }
+            reducer?.settleRequest(id: approvalID, approval: true)
+            reducer?.settleRequest(id: id, approval: false)
+        }
+        if ["approval.settled", "clarify.settled"].contains(frame["type"].text ?? ""),
+           let id = frame["payload"]["prompt_id"].text {
+            serverRequests.removeAll { $0["id"].text == id || $0["params"]["request_id"].text == id }
+        }
+        reducer?.apply(frame)
+    }
+
+    private func restoreSnapshotRequests(_ snapshot: HermesJSON, runtime: String) {
+        for prompt in snapshot["prompts"].list ?? [] {
+            guard let id = prompt["prompt_id"].text, let kind = prompt["kind"].text,
+                  ["approval", "clarify"].contains(kind), let generation = prompt["execution_generation"].integer else { continue }
+            reducer?.addRequest(id: id, approval: kind == "approval", payload: prompt, generation: generation)
+        }
+        for frame in snapshot["open_requests"].list ?? [] {
+            let method = frame["method"].text, params = frame["params"]
+            guard (method == "approval" || method == "clarify"), params["session_id"].text == runtime,
+                  let envelopeID = frame["id"].text else { continue }
+            let id = method == "approval" ? (params["request_id"].text ?? envelopeID) : envelopeID
+            reducer?.addRequest(id: id, approval: method == "approval", payload: params,
+                                generation: params["execution_generation"].integer)
+            if request(id: id, approval: method == "approval").map({ !$0.settled }) == true,
+               !serverRequests.contains(where: { $0["id"].text == envelopeID }) { serverRequests.append(frame) }
+        }
+    }
+
+    private func restoreServerRequests() {
+        for frame in serverRequests {
+            let method = frame["method"].text, params = frame["params"]
+            guard method == "approval" || method == "clarify" else { continue }
+            let id = method == "approval" ? (params["request_id"].text ?? frame["id"].text) : frame["id"].text
+            if let id { reducer?.addRequest(id: id, approval: method == "approval", payload: params,
+                                            generation: params["execution_generation"].integer) }
+        }
+    }
+
+    private func restorePending(session: HermesSession) {
+        Task { @MainActor [weak self, weak session] in
+            guard let self, let session else { return }
+            await self.loadPending(session: session)
+            self.onTurnChange?()
+        }
+    }
+
+    private func refreshModelOptions(session: HermesSession) {
+        modelOptionsRevision += 1
+        let revision = modelOptionsRevision
+        Task { @MainActor [weak self, weak session] in
+            guard let self, let session, let runtime = session.runtimeID else { return }
+            do {
+                let reply = try await session.call(.modelOptions(sessionID: runtime, profile: session.profile))
+                guard self.session === session, session.runtimeID == runtime, self.modelOptionsRevision == revision,
+                      let providers = reply["providers"].list else { return }
+                var options: [HermesModelOption] = [], seen: Set<String> = []
+                for provider in providers {
+                    guard let slug = provider["slug"].text, !slug.isEmpty, provider["authenticated"].flag != false else { continue }
+                    let unavailable = Set((provider["unavailable_models"].list ?? []).compactMap(\.text))
+                    for model in (provider["models"].list ?? []).compactMap(\.text) where !model.isEmpty && !unavailable.contains(model) {
+                        let option = HermesModelOption(id: model, provider: slug,
+                            allowsReasoning: provider["capabilities"][model]["reasoning"].flag != false,
+                            canDisableReasoning: provider["capabilities"][model]["can_disable_reasoning"].flag != false)
+                        if seen.insert(option.identity).inserted { options.append(option) }
+                    }
+                }
+                self.modelOptions = options
+                if let model = reply["model"].text { self.reducer?.setModel(model, provider: reply["provider"].text) }
+            } catch { /* Optional on older servers. */ }
+        }
+    }
+
+    private func loadPending(session: HermesSession) async {
+        guard let runtime = session.runtimeID else { return }
+        let generation = session.executionGeneration
+        do {
+            let reply = try await session.call(.approvalPending(sessionID: runtime))
+            guard self.session === session, session.runtimeID == runtime, session.executionGeneration == generation else { return }
+            reducer?.restorePendingApprovals(reply, generation: sessionGateway?.speaksCanonicalProtocol == true ? generation : nil)
+        } catch {
+            // Older servers may not implement this optional read; replay remains authoritative.
+        }
     }
 
     private func adoptReplayBoundary(_ recovery: HermesSession.Recovery) {

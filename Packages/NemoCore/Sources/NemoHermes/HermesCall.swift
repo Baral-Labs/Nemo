@@ -2,6 +2,11 @@ import Foundation
 
 /// Session RPCs ported from Hermex. Commands are never retried after a socket failure.
 public enum HermesCall: Equatable, Sendable {
+    public struct Image: Equatable, Sendable {
+        public let path: String
+        public let mime: String
+        public init(path: String, mime: String) { self.path = path; self.mime = mime }
+    }
     public struct Fence: Equatable, Sendable {
         public let profile: String
         public let generation: Int?
@@ -37,7 +42,12 @@ public enum HermesCall: Equatable, Sendable {
     case sessionClose(runtime: String)
     case sessionDelete(profile: String, key: String)
     case sessionMutate(profile: String, runtime: String, revision: Int, generation: Int?, title: String?)
-    case promptSubmit(sessionID: String, text: String, fence: Fence? = nil)
+    case modelOptions(sessionID: String, profile: String)
+    case configReasoning(sessionID: String, profile: String, effort: String)
+    case configModel(sessionID: String, profile: String, value: String, confirm: Bool)
+    case mutateModel(profile: String, runtime: String, revision: Int, generation: Int?, model: String, provider: String, confirm: String?)
+    case promptSubmit(sessionID: String, text: String, fence: Fence? = nil, images: [Image] = [])
+    case fileAttach(sessionID: String, name: String, dataURL: String)
     case sessionSteer(sessionID: String, text: String, fence: Fence? = nil)
     case sessionInterrupt(sessionID: String, fence: Fence? = nil)
     case approvalPending(sessionID: String)
@@ -61,7 +71,11 @@ public enum HermesCall: Equatable, Sendable {
         case .sessionClose: "session.close"
         case .sessionDelete: "session.delete"
         case .sessionMutate: "session.mutate"
+        case .modelOptions: "model.options"
+        case .configReasoning, .configModel: "config.set"
+        case .mutateModel: "session.mutate"
         case .promptSubmit: "prompt.submit"
+        case .fileAttach: "file.attach"
         case .sessionSteer: "session.steer"
         case .sessionInterrupt: "session.interrupt"
         case .approvalPending: "approval.pending"
@@ -109,12 +123,30 @@ public enum HermesCall: Equatable, Sendable {
                  "expected_revision": .number(Double(revision)), "operation": .string(title == nil ? "delete" : "rename"),
                  "payload": .object(title.map { ["title": .string($0)] } ?? [:])]
             if title == nil, let generation { p["expected_generation"] = .number(Double(generation)) }
-        case .promptSubmit(let id, let text, let fence):
+        case .modelOptions(let id, let profile):
+            p = ["session_id": .string(id), "profile": .string(profile)]
+        case .configReasoning(let id, let profile, let effort):
+            guard ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(effort) else { throw HermesError.unsupported }
+            p = ["session_id": .string(id), "profile": .string(profile), "scope": .string("session"),
+                 "key": .string("reasoning"), "value": .string(effort)]
+        case .configModel(let id, let profile, let value, let confirm):
+            p = ["session_id": .string(id), "profile": .string(profile), "scope": .string("session"),
+                 "key": .string("model"), "value": .string(value), "confirm_expensive_model": .bool(confirm)]
+        case .mutateModel(let profile, let runtime, let revision, let generation, let model, let provider, let confirm):
+            var payload: [String: HermesJSON] = ["model": .string(model), "provider": .string(provider)]
+            if let confirm { payload["confirm"] = .string(confirm) }
+            p = ["profile": .string(profile), "session_id": .string(runtime), "request_id": .string(UUID().uuidString),
+                 "expected_revision": .number(Double(revision)), "operation": .string("model"), "payload": .object(payload)]
+            if let generation { p["expected_generation"] = .number(Double(generation)) }
+        case .promptSubmit(let id, let text, let fence, let images):
             p = ["session_id": .string(id), "text": .string(text), "queued": .bool(true)]
+            if !images.isEmpty { p["attachments"] = .array(images.map { .object(["path": .string($0.path), "mime": .string($0.mime)]) }) }
             if canonical {
                 p["submission_id"] = .string(UUID().uuidString)
                 if let fence { p["profile"] = .string(fence.profile) }
             }
+        case .fileAttach(let id, let name, let dataURL):
+            p = ["session_id": .string(id), "name": .string(name), "data_url": .string(dataURL)]
         case .sessionSteer(let id, let text, let fence):
             p = ["session_id": .string(id), "text": .string(text)]
             if canonical, let fence { p.merge(fence.params) { $1 } }

@@ -134,6 +134,8 @@ actor ScriptedSocket: HermesSocket {
     var refusalMethod: String?
     var profiles: [HermesJSON] = []
     var projects: [String: [HermesJSON]] = [:]
+    var pendingApprovals: [HermesJSON] = []
+    var snapshotExtras: [String: HermesJSON] = [:]
     let sessionEpoch: String
 
     init(ready: Bool = true, canonical: Bool = true) {
@@ -148,6 +150,8 @@ actor ScriptedSocket: HermesSocket {
     }
     func setBeforeReplay(_ events: [HermesJSON]) { beforeReplay = events }
     func setRefusal(_ method: String) { refusalMethod = method }
+    func setPendingApprovals(_ approvals: [HermesJSON]) { pendingApprovals = approvals }
+    func setSnapshotExtras(_ extras: [String: HermesJSON]) { snapshotExtras = extras }
     func setProfiles(_ profiles: [HermesJSON], projects: [String: [HermesJSON]] = [:]) {
         self.profiles = profiles; self.projects = projects
     }
@@ -221,11 +225,14 @@ actor ScriptedSocket: HermesSocket {
         case "session.mutate":
             result = .object(["operation": frame["params"]["operation"]])
         case "approval.respond": result = .object(["resolved": .number(1), "status": .string("resolved")])
+        case "approval.pending": result = .object(["approvals": .array(pendingApprovals)])
+        case "clarify.respond": result = .object(["status": .string("resolved")])
+        case "clarify.lock": result = .object(["status": .string("ok"), "remaining": .array([])])
         case "request.answer": result = .object(["status": .string("ok")])
         case "session.resume":
             result = .object(["session_id": .string("runtime"), "stored_session_id": .string("stored"),
                               "replay_epoch": .string(sessionEpoch), "subscription_id": .string("sub"),
-                              "execution_generation": .number(3), "revision": .number(7)])
+                              "execution_generation": .number(3), "revision": .number(7)].merging(snapshotExtras) { _, value in value })
         case "session.events.since":
             for event in beforeReplay { try emit(event) }
             beforeReplay = []

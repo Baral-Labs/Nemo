@@ -1,6 +1,6 @@
 import Foundation
 
-/// A presentation-independent transcript. Raw request data is retained for a future UI.
+/// A presentation-independent transcript. The server remains the authority for requests.
 public struct HermesTranscriptEvent: Identifiable, Equatable, Sendable {
     public struct Tool: Equatable, Sendable {
         // Older gateways do not report success or failure on tool.complete.
@@ -37,6 +37,8 @@ public struct HermesTranscriptEvent: Identifiable, Equatable, Sendable {
         public let generation: Int?
         public let payload: HermesJSON
         public var settled: Bool
+        /// A known answer, if this client submitted it or the server supplied it.
+        public var outcome: String? = nil
     }
 
     public enum Ending: Equatable, Sendable { case finished, interrupted, error(String?) }
@@ -65,6 +67,11 @@ public struct HermesUsage: Equatable, Sendable {
     public let contextMax: Int?
     public let input: Int?
     public let output: Int?
+
+    public var fraction: Double? {
+        guard let used = contextUsed, used >= 0, let max = contextMax, max > 0 else { return nil }
+        return Double(used) / Double(max)
+    }
 }
 
 /// Folds one runtime's event stream. A new replay epoch requires a new reducer.
@@ -198,25 +205,23 @@ public struct HermesTurnReducer: Sendable {
                                    state: payload["is_error"].flag.map { $0 ? .failed : .succeeded } ?? .completed)))
             }
         case "approval.request", "clarify.request":
-            guard let id = payload["prompt_id"].text, !id.isEmpty else { return }
             let type = frame["type"].text ?? ""
-            guard seenRequests.insert(type + ":" + id).inserted else { return }
-            let request = HermesTranscriptEvent.Request(id: id, generation: frame["execution_generation"].integer,
-                                                        payload: payload, settled: false)
-            if currentTurnStart == nil { currentTurnStart = items.count }
-            breakStreams()
-            append(type == "approval.request" ? .approval(request) : .clarify(request))
+            guard let id = payload["prompt_id"].text else { return }
+            addRequest(id: id, approval: type == "approval.request", payload: payload,
+                       generation: frame["execution_generation"].integer ?? payload["execution_generation"].integer)
         case "approval.settled", "clarify.settled":
             guard let id = payload["prompt_id"].text else { return }
-            settleRequest(id: id, approval: frame["type"].text == "approval.settled")
+            settleRequest(id: id, approval: frame["type"].text == "approval.settled",
+                          outcome: payload["choice"].text ?? payload["answer"].text)
         case "session.usage":
+            updateUsage(payload)
             updateUsage(payload["usage"])
         case "session.title":
             if let key = payload["session_id"].text, let storedSessionID, key != storedSessionID { return }
             if let value = payload["title"].text, !value.isEmpty { title = value }
         case "session.updated":
             // Only the fields used for deferred control updates; never interpret unknown data.
-            let keys = ["operation", "status", "confirm", "confirm_message", "payload", "effort"]
+            let keys = ["operation", "status", "confirm", "confirm_message", "payload", "effort", "target_model"]
             sessionUpdate = .object(Dictionary(uniqueKeysWithValues: keys.compactMap { key in
                 payload[key] == .null ? nil : (key, payload[key])
             }))
@@ -368,22 +373,53 @@ public struct HermesTurnReducer: Sendable {
 
     private mutating func updateUsage(_ value: HermesJSON) {
         guard value.fields != nil else { return }
-        let used = value["context_used"].integer, max = value["context_max"].integer
-        let input = value["input"].integer, output = value["output"].integer
+        let used = value["context_used"].integer ?? value["last_prompt_tokens"].integer ?? value["context_tokens"].integer
+        let max = value["context_max"].integer ?? value["context_length"].integer
+        let input = value["input"].integer ?? value["input_tokens"].integer
+        let output = value["output"].integer ?? value["output_tokens"].integer
         guard used != nil || max != nil || input != nil || output != nil else { return }
         usage = .init(contextUsed: used ?? usage?.contextUsed, contextMax: max ?? usage?.contextMax,
                       input: input ?? usage?.input, output: output ?? usage?.output)
     }
 
-    private mutating func settleRequest(id: String, approval: Bool) {
+    public mutating func addRequest(id: String, approval: Bool, payload: HermesJSON, generation: Int? = nil) {
+        guard !id.isEmpty else { return }
+        let key = (approval ? "approval.request:" : "clarify.request:") + id
+        guard seenRequests.insert(key).inserted else { return }
+        let request = HermesTranscriptEvent.Request(id: id, generation: generation, payload: payload, settled: false)
+        if currentTurnStart == nil { currentTurnStart = items.count }
+        breakStreams()
+        append(approval ? .approval(request) : .clarify(request))
+    }
+
+    /// `approval.pending` returns an approvals array on Hermes Dashboard.
+    public mutating func restorePendingApprovals(_ reply: HermesJSON, generation: Int? = nil) {
+        for payload in reply["approvals"].list ?? [] {
+            guard let id = payload["request_id"].text ?? payload["prompt_id"].text ?? payload["approval_id"].text ?? payload["id"].text else { continue }
+            addRequest(id: id, approval: true, payload: payload,
+                       generation: payload["execution_generation"].integer ?? generation)
+        }
+    }
+
+    public mutating func settleRequest(id: String, approval: Bool, outcome: String? = nil) {
+        // A cancellation can arrive before an optional pending read returns.
+        seenRequests.insert((approval ? "approval.request:" : "clarify.request:") + id)
         for index in items.indices {
             switch items[index].kind {
             case .approval(var request) where approval && request.id == id:
-                request.settled = true; items[index].kind = .approval(request)
+                request.settled = true; request.outcome = outcome ?? request.outcome; items[index].kind = .approval(request)
             case .clarify(var request) where !approval && request.id == id:
-                request.settled = true; items[index].kind = .clarify(request)
+                request.settled = true; request.outcome = outcome ?? request.outcome; items[index].kind = .clarify(request)
             default: break
             }
         }
+    }
+
+    public mutating func setReasoningEffort(_ value: String) { reasoningEffort = value }
+
+    public mutating func setModel(_ value: String, provider: String?) {
+        guard !value.isEmpty else { return }
+        model = value
+        if let provider, !provider.isEmpty { self.provider = provider }
     }
 }

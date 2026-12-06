@@ -1,6 +1,70 @@
 import Foundation
+import ImageIO
+import NemoAI
 import NemoHermes
 import Observation
+import UniformTypeIdentifiers
+
+struct HermesDraftFile: Identifiable, Sendable {
+    let id = UUID()
+    let name: String
+    let mime: String
+    let data: Data
+    let image: Bool
+
+    static let maxFile = 25 * 1024 * 1024
+    static let maxTotal = 50 * 1024 * 1024
+    static let limitMessage = "Use up to 8 attachments, 25 MB each and 50 MB total."
+
+    static func prepare(data: Data, filename: String) throws -> Self {
+        guard !data.isEmpty, data.count <= maxFile else { throw FileError.limit }
+        let name = URL(fileURLWithPath: filename).lastPathComponent
+        let type = UTType(filenameExtension: URL(fileURLWithPath: name).pathExtension) ?? .data
+        if type.conforms(to: .image), let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+               kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+               kCGImageSourceThumbnailMaxPixelSize: 4096
+           ] as CFDictionary) {
+            let alpha = image.alphaInfo
+            let transparent = alpha == .first || alpha == .last || alpha == .premultipliedFirst || alpha == .premultipliedLast || alpha == .alphaOnly
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(output, (transparent ? UTType.png : UTType.jpeg).identifier as CFString, 1, nil) else { throw FileError.unreadable }
+            CGImageDestinationAddImage(destination, image, (transparent ? [:] : [kCGImageDestinationLossyCompressionQuality: 0.9]) as CFDictionary)
+            guard CGImageDestinationFinalize(destination), output.length <= maxFile else { throw FileError.limit }
+            let base = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
+            return Self(name: base + (transparent ? ".png" : ".jpg"), mime: transparent ? "image/png" : "image/jpeg", data: output as Data, image: true)
+        }
+        if type.conforms(to: .image) { throw FileError.unreadable }
+        return Self(name: name, mime: type.preferredMIMEType ?? "application/octet-stream", data: data, image: false)
+    }
+
+    enum FileError: LocalizedError {
+        case limit, unreadable
+        var errorDescription: String? { self == .limit ? HermesDraftFile.limitMessage : "Could not read this attachment. Choose it again." }
+    }
+}
+
+struct HermesQueuedPrompt: Identifiable, Sendable {
+    let id = UUID()
+    let text: String
+    let files: [HermesDraftFile]
+}
+
+struct HermesModelConfirmation {
+    let option: HermesModelOption
+    let message: String
+    let token: String?
+}
+
+/// Local queues are keyed by the full profile/session identity, never sent speculatively.
+struct HermesPromptQueues {
+    private(set) var sessions: [String: [HermesQueuedPrompt]] = [:]
+    func items(for session: String) -> [HermesQueuedPrompt] { sessions[session] ?? [] }
+    mutating func append(_ item: HermesQueuedPrompt, session: String) { sessions[session, default: []].append(item) }
+    mutating func prepend(_ item: HermesQueuedPrompt, session: String) { sessions[session, default: []].insert(item, at: 0) }
+    mutating func remove(_ id: UUID, session: String) { sessions[session]?.removeAll { $0.id == id } }
+    mutating func clear() { sessions.removeAll() }
+}
 
 /// Window ownership is independent of the local ChatStore and can be tested without a window.
 @MainActor @Observable
@@ -26,18 +90,39 @@ final class HermesChatCoordinator {
     var selectedProfile: String?
     var search = ""
     var draft = ""
+    var context: [AIAttachment] = []
+    var files: [HermesDraftFile] = []
+    var contextNotice: String?
+    var gatheringContext = false
+    var preparingFiles = false
+    var readingFiles = 0
+    private(set) var queues = HermesPromptQueues()
+    private(set) var sending = false
+    private(set) var answering: Set<String> = []
+    private(set) var changingSettings = false
+    var modelConfirmation: HermesModelConfirmation?
+    private var deferredModel: HermesModelOption?
+    private var handledConfirmation: String?
+    @ObservationIgnored private var pendingImports: [(data: Data, name: String)] = []
     var error: String?
     var busy = false
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
-    private var selectionGeneration = 0
+    private(set) var selectionGeneration = 0
 
-    init(remote: HermesSessionController = HermesSessionController()) { self.remote = remote }
+    init(remote: HermesSessionController = HermesSessionController()) {
+        self.remote = remote
+        remote.onTurnChange = { [weak self] in self?.turnChanged() }
+    }
+
+    var queued: [HermesQueuedPrompt] { selectedID.map { queues.items(for: $0) } ?? [] }
 
     func close() {
         selectionGeneration += 1
         for task in tasks.values { task.cancel() }
         tasks.removeAll()
         remote.close()
+        queues.clear(); context = []; files = []; pendingImports = []; contextNotice = nil; gatheringContext = false; preparingFiles = false; readingFiles = 0; sending = false; answering = []
+        changingSettings = false; modelConfirmation = nil; deferredModel = nil; handledConfirmation = nil
         selectedID = nil; selectedKey = nil; selectedProfile = nil; search = ""; draft = ""; error = nil; busy = false
     }
 
@@ -55,9 +140,11 @@ final class HermesChatCoordinator {
         guard let row = rows.first(where: { $0.id == id }) ?? fallback else { return }
         selectionGeneration += 1
         let owner = selectionGeneration
-        selectedID = id; selectedKey = row.key; selectedProfile = row.profile; draft = ""; busy = true
+        selectedID = id; selectedKey = row.key; selectedProfile = row.profile; draft = ""; context = []; files = []; busy = true; sending = false
+        gatheringContext = false; preparingFiles = false; readingFiles = 0; contextNotice = nil; pendingImports = []; answering = []
+        changingSettings = false; modelConfirmation = nil; deferredModel = nil; handledConfirmation = nil
         perform {
-            defer { if self.selectionGeneration == owner { self.busy = false } }
+            defer { if self.selectionGeneration == owner { self.busy = false; self.drainQueue() } }
             guard self.selectionGeneration == owner else { throw HermesError.stale }
             try await self.remote.openSession(key: row.key, profile: row.profile)
         }
@@ -67,6 +154,8 @@ final class HermesChatCoordinator {
         guard !busy else { return }
         selectionGeneration += 1
         let owner = selectionGeneration
+        gatheringContext = false; preparingFiles = false; readingFiles = 0; pendingImports = []
+        answering = []; changingSettings = false; modelConfirmation = nil; deferredModel = nil; handledConfirmation = nil
         busy = true
         perform {
             defer { if self.selectionGeneration == owner { self.busy = false } }
@@ -74,7 +163,7 @@ final class HermesChatCoordinator {
             guard self.selectionGeneration == owner else { throw HermesError.stale }
             let profile = self.remote.defaultProfile
             self.selectedID = HermesSidebarSession.identity(profile: profile, key: key)
-            self.selectedKey = key; self.selectedProfile = profile; self.draft = ""
+            self.selectedKey = key; self.selectedProfile = profile; self.draft = ""; self.context = []; self.files = []; self.sending = false
             try await self.remote.openSession(key: key)
             self.remote.refreshSessions()
         }
@@ -103,13 +192,133 @@ final class HermesChatCoordinator {
 
     func send(steer: Bool = false) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, selectedID != nil, remote.state == .connected else { return }
+        guard (!text.isEmpty || !context.isEmpty || !files.isEmpty), selectedID != nil, remote.state == .connected,
+              !sending, !preparingFiles, readingFiles == 0, !gatheringContext, !steer || files.isEmpty else { return }
+        let prompt = ChatMessage.user(text.isEmpty && context.isEmpty && !files.isEmpty ? "Describe the attached file." : text,
+                                      attachments: context).textWithInlinedFiles
+        let item = HermesQueuedPrompt(text: prompt, files: files)
         draft = ""
+        context = []; files = []; contextNotice = nil
+        let owner = selectionGeneration
+        if steer {
+            perform {
+                guard self.selectionGeneration == owner else { throw HermesError.stale }
+                _ = try await self.remote.steer(prompt)
+            }
+        } else {
+            start(item, fromQueue: false)
+        }
+    }
+
+    func queue() {
+        guard let id = selectedID, remote.reducer?.isRunning == true, !sending, !preparingFiles, readingFiles == 0, !gatheringContext else { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !context.isEmpty || !files.isEmpty else { return }
+        let prompt = ChatMessage.user(text.isEmpty && context.isEmpty && !files.isEmpty ? "Describe the attached file." : text,
+                                      attachments: context).textWithInlinedFiles
+        queues.append(HermesQueuedPrompt(text: prompt, files: files), session: id)
+        draft = ""; context = []; files = []; contextNotice = nil
+    }
+
+    func removeQueued(_ id: UUID) {
+        guard let session = selectedID else { return }
+        queues.remove(id, session: session)
+        drainQueue()
+    }
+
+    func addContext(_ gather: @escaping @MainActor () async throws -> AIAttachment) {
+        guard !gatheringContext else { return }
+        gatheringContext = true; contextNotice = nil
         let owner = selectionGeneration
         perform {
-            guard self.selectionGeneration == owner else { throw HermesError.stale }
-            if steer { _ = try await self.remote.steer(text) }
-            else { _ = try await self.remote.send(text) }
+            defer { if self.selectionGeneration == owner { self.gatheringContext = false } }
+            do {
+                let result = try await gather()
+                guard self.selectionGeneration == owner else { return }
+                self.context.append(result)
+            } catch is CancellationError { } catch {
+                if self.selectionGeneration == owner { self.contextNotice = error.localizedDescription }
+            }
+        }
+    }
+
+    func addFiles(_ incoming: [(data: Data, name: String)]) {
+        guard !incoming.isEmpty else { return }
+        if preparingFiles { pendingImports.append(contentsOf: incoming); return }
+        guard files.count + incoming.count <= 8, incoming.allSatisfy({ $0.data.count <= HermesDraftFile.maxFile }),
+              files.reduce(incoming.reduce(0, { $0 + $1.data.count }), { $0 + $1.data.count }) <= HermesDraftFile.maxTotal else {
+            contextNotice = HermesDraftFile.limitMessage; return
+        }
+        preparingFiles = true; contextNotice = nil
+        let owner = selectionGeneration
+        perform {
+            defer {
+                if self.selectionGeneration == owner {
+                    self.preparingFiles = false
+                    let pending = self.pendingImports
+                    self.pendingImports = []
+                    if !pending.isEmpty { self.addFiles(pending) }
+                }
+            }
+            do {
+                let prepared = try await Task.detached { try incoming.map { try HermesDraftFile.prepare(data: $0.data, filename: $0.name) } }.value
+                guard self.selectionGeneration == owner else { return }
+                guard self.files.reduce(prepared.reduce(0, { $0 + $1.data.count }), { $0 + $1.data.count }) <= HermesDraftFile.maxTotal else { throw HermesDraftFile.FileError.limit }
+                self.files.append(contentsOf: prepared)
+            } catch {
+                if self.selectionGeneration == owner { self.contextNotice = error.localizedDescription }
+            }
+        }
+    }
+
+    private func drainQueue() {
+        guard let id = selectedID, !busy, !sending, remote.state == .connected, remote.reducer?.isRunning == false,
+              let item = queues.items(for: id).first else { return }
+        start(item, fromQueue: true)
+    }
+
+    private func start(_ item: HermesQueuedPrompt, fromQueue: Bool) {
+        guard let sessionID = selectedID, !sending else { return }
+        let owner = selectionGeneration
+        sending = true
+        perform {
+            var dispatched = false
+            var completed = false
+            defer {
+                if self.selectionGeneration == owner {
+                    self.sending = false
+                    if completed { self.drainQueue() }
+                }
+            }
+            do {
+                var references: [String] = [], images: [HermesCall.Image] = []
+                for file in item.files {
+                    guard self.selectionGeneration == owner else { throw HermesError.stale }
+                    let uploaded = try await self.remote.upload(data: file.data, name: file.name, mime: file.mime, image: file.image)
+                    if let reference = uploaded.reference { references.append(reference) }
+                    if let image = uploaded.image { images.append(image) }
+                }
+                guard self.selectionGeneration == owner, self.selectedID == sessionID else { throw HermesError.stale }
+                if fromQueue {
+                    guard self.queues.items(for: sessionID).contains(where: { $0.id == item.id }) else { return }
+                    self.queues.remove(item.id, session: sessionID)
+                }
+                dispatched = true
+                _ = try await self.remote.send(([item.text] + references).filter { !$0.isEmpty }.joined(separator: "\n\n"), images: images)
+                completed = true
+            } catch {
+                let definitelyRejected = error is HermesFenceRefusal || (error as? HermesError).map {
+                    if case .rejected = $0 { return true }; return false
+                } == true
+                if dispatched, fromQueue, definitelyRejected, self.selectionGeneration == owner {
+                    self.queues.prepend(item, session: sessionID)
+                }
+                if !dispatched, !fromQueue, self.selectionGeneration == owner {
+                    self.draft = [item.text, self.draft].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                    self.files = item.files + self.files
+                }
+                throw error
+            }
         }
     }
 
@@ -118,6 +327,69 @@ final class HermesChatCoordinator {
         perform {
             guard self.selectionGeneration == owner else { throw HermesError.stale }
             _ = try await self.remote.stop()
+        }
+    }
+
+    func answerApproval(_ id: String, choice: HermesCall.ApprovalChoice) {
+        respond(id) { _ = try await self.remote.answerApproval(id: id, choice: choice) }
+    }
+
+    func setReasoning(_ value: String) {
+        guard !changingSettings else { return }
+        changingSettings = true
+        let owner = selectionGeneration
+        perform {
+            defer { if self.selectionGeneration == owner { self.changingSettings = false } }
+            try await self.remote.setReasoning(value)
+        }
+    }
+
+    func setModel(_ option: HermesModelOption, confirmation: HermesModelConfirmation? = nil) {
+        guard !changingSettings else { return }
+        changingSettings = true; modelConfirmation = nil
+        let owner = selectionGeneration
+        perform {
+            defer { if self.selectionGeneration == owner { self.changingSettings = false } }
+            let reply = try await self.remote.setModel(option, confirmation: confirmation?.token, legacyConfirmed: confirmation != nil)
+            guard self.selectionGeneration == owner else { throw HermesError.stale }
+            if reply["status"].text == "confirmation_required" || reply["confirm_required"].flag == true {
+                self.modelConfirmation = HermesModelConfirmation(option: option,
+                    message: reply["confirm_message"].text ?? reply["warning"].text ?? "Confirm this model change?",
+                    token: reply["confirm"].text)
+            } else if reply["status"].text == "deferred" || reply["deferred"].flag == true {
+                self.deferredModel = option
+            } else { self.deferredModel = nil }
+        }
+    }
+
+    private func turnChanged() {
+        if let model = deferredModel, let update = remote.reducer?.sessionUpdate,
+           update["operation"].text == "model", update["status"].text == "confirmation_required",
+           update["payload"]["model"].text == model.id, let token = update["confirm"].text,
+           !token.isEmpty, handledConfirmation != token {
+            handledConfirmation = token; deferredModel = nil
+            modelConfirmation = HermesModelConfirmation(option: model,
+                message: update["confirm_message"].text ?? "Confirm this model change?", token: token)
+        }
+        drainQueue()
+    }
+
+    func answerClarification(_ id: String, answer: String) {
+        respond(id) { _ = try await self.remote.answerClarification(id: id, answer: answer) }
+    }
+
+    func answerQuestions(_ id: String, answers: [(id: String, answer: String)]) {
+        respond(id) { try await self.remote.answerQuestions(id: id, answers: answers) }
+    }
+
+    private func respond(_ id: String, action: @escaping @MainActor () async throws -> Void) {
+        guard !answering.contains(id), remote.state == .connected else { return }
+        answering.insert(id)
+        let owner = selectionGeneration
+        perform {
+            defer { if self.selectionGeneration == owner { self.answering.remove(id) } }
+            guard self.selectionGeneration == owner else { throw HermesError.stale }
+            try await action()
         }
     }
 

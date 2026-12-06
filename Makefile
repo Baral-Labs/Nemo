@@ -33,7 +33,7 @@ test-native: build
 		Apps/macOS/Nemo/Services/HermesServerSettings.swift Apps/macOS/Nemo/AI/Hermes/HermesSessionController.swift \
 		Apps/macOS/Nemo/AI/Hermes/HermesChatModels.swift \
 		Packages/NemoCore/Tests/NemoHermesTests/HermesTestSupport.swift Tests/Native/HermesIntegrationTests.swift \
-		$(DERIVED)/Build/Products/Debug/NemoHermes.o $(DERIVED)/Build/Products/Debug/NemoCore.o -lsqlite3 -o .build/native-hermes-tests
+		$(DERIVED)/Build/Products/Debug/NemoHermes.o $(DERIVED)/Build/Products/Debug/NemoAI.o $(DERIVED)/Build/Products/Debug/NemoCore.o -lsqlite3 -o .build/native-hermes-tests
 	@trap 'rm -f .build/native-hermes-tests' EXIT; .build/native-hermes-tests
 
 test: test-core test-native

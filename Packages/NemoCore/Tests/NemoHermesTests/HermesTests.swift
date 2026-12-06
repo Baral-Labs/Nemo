@@ -39,6 +39,44 @@ import Testing
         #expect(connection.serverVersion == "0.23.1")
     }
 
+    @Test func imageUploadUsesAuthenticatedHermexRequestShape() async throws {
+        let host = MockHTTP(.password)
+        host.set("/api/chat/image-upload", MockReply(#"{"ok":true,"path":"/srv/image.png","mime_type":"image/png"}"#))
+        let connection = try passwordConnection(host, headers: [.init(name: "CF-Access-Client-Id", value: "proxy")])
+        defer { connection.retire() }
+        let bytes = try await connection.data(.uploadImage(profile: "work team", filename: "image.png", dataURL: "data:image/png;base64,YQ=="))
+        let reply = try JSONDecoder().decode(HermesJSON.self, from: bytes)
+        #expect(reply["path"].text == "/srv/image.png")
+        let request = try #require(host.requests("/api/chat/image-upload").first)
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(request.value(forHTTPHeaderField: "CF-Access-Client-Id") == "proxy")
+        #expect(request.value(forHTTPHeaderField: "Cookie")?.contains("session=fixture-cookie") == true)
+        #expect(URLComponents(url: try #require(request.url), resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "profile", value: "work team")])
+        let body = try JSONDecoder().decode(HermesJSON.self, from: #require(host.requestBodies("/api/chat/image-upload").first))
+        #expect(body["filename"].text == "image.png" && body["data_url"].text == "data:image/png;base64,YQ==")
+        let file = try HermesCall.fileAttach(sessionID: "runtime", name: "id-file.txt", dataURL: "data:text/plain;base64,YQ==").params(canonical: false)
+        #expect(file == ["session_id": .string("runtime"), "name": .string("id-file.txt"), "data_url": .string("data:text/plain;base64,YQ==")])
+        let prompt = try HermesCall.promptSubmit(sessionID: "runtime", text: "look", fence: .init(profile: "work", generation: 1),
+                                                 images: [.init(path: "/srv/image.png", mime: "image/png")]).params(canonical: true)
+        #expect(prompt["attachments"]?.list?.first?["path"].text == "/srv/image.png")
+        #expect(prompt["attachments"]?.list?.first?["mime"].text == "image/png")
+    }
+
+    @Test func modelAndReasoningControlsMatchHermexCalls() throws {
+        let effort = try HermesCall.configReasoning(sessionID: "runtime", profile: "work", effort: "high").params(canonical: true)
+        #expect(effort == ["session_id": .string("runtime"), "profile": .string("work"), "scope": .string("session"),
+                           "key": .string("reasoning"), "value": .string("high")])
+        #expect(throws: HermesError.self) {
+            try HermesCall.configReasoning(sessionID: "runtime", profile: "work", effort: "unsupported").params(canonical: true)
+        }
+        let mutation = try HermesCall.mutateModel(profile: "work", runtime: "runtime", revision: 7, generation: 3,
+                                                   model: "model", provider: "provider", confirm: "token").params(canonical: true)
+        #expect(mutation["operation"] == .string("model"))
+        #expect(mutation["expected_revision"] == .number(7) && mutation["expected_generation"] == .number(3))
+        #expect(mutation["payload"] == .object(["model": .string("model"), "provider": .string("provider"), "confirm": .string("token")]))
+    }
+
     @Test func openPageTokenIsUsedForRESTAndUpgrade() async throws {
         let host = MockHTTP(.open)
         let connection = try HermesConnection(address: host.address, authentication: .open,

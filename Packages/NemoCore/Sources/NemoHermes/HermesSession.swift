@@ -97,6 +97,13 @@ import Foundation
 
     public var fence: HermesCall.Fence { .init(profile: profile, generation: executionGeneration) }
 
+    /// A mutation reply can advance fences before the corresponding event arrives.
+    public func adoptMutation(_ reply: HermesJSON) {
+        guard isConnected, reply["session_id"].text == runtimeID else { return }
+        if let value = reply["revision"].integer, value >= (revision ?? 0) { revision = value }
+        if let value = reply["execution_generation"].integer, value >= (executionGeneration ?? 0) { executionGeneration = value }
+    }
+
     public func close() {
         guard !closed else { return }
         closed = true; generation += 1; isConnected = false

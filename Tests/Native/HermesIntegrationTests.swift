@@ -1,4 +1,5 @@
 import Foundation
+import NemoAI
 import NemoHermes
 
 @main struct HermesIntegrationTests {
@@ -104,6 +105,71 @@ import NemoHermes
         precondition(sentPrompts.count == 1)
 
         sidebarAndScrollTests()
+        queueAndContextTests()
+        let queueSocket = ScriptedSocket(), queueFactory = SocketFactory([queueSocket])
+        await queueSocket.setPendingApprovals([.object(["request_id": .string("restored"), "command": .string("pwd")])])
+        await queueSocket.setSnapshotExtras(["prompts": .array([.object([
+            "prompt_id": .string("restored-question"), "kind": .string("clarify"), "execution_generation": .number(3),
+            "question": .string("Which?"), "choices": .array([.string("A"), .string("B")]), "multi_select": .bool(true)
+        ])])])
+        let queueConnection = try HermesConnection(address: host.address,
+            authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
+            credentialStore: store, configuration: mockConfiguration())
+        _ = queueConnection.gateway(options: .init(socketFactory: { queueFactory.make($0) }))
+        let queueRemote = HermesSessionController(settings: reloaded, connectionFactory: { queueConnection })
+        let queueCoordinator = HermesChatCoordinator(remote: queueRemote)
+        queueCoordinator.selectedID = "work\u{1f}stored"
+        queueCoordinator.selectedKey = "stored"
+        queueCoordinator.selectedProfile = "work"
+        try await queueRemote.openSession(key: "stored", profile: "work")
+        precondition(queueRemote.items.contains { item in
+            if case .approval(let request) = item.kind { return request.id == "restored" && request.generation == 3 && !request.settled }
+            return false
+        })
+        _ = try await queueRemote.answerApproval(id: "restored", choice: .deny)
+        precondition(queueRemote.items.contains { item in
+            if case .approval(let request) = item.kind { return request.id == "restored" && request.settled && request.outcome == "deny" }
+            return false
+        })
+        precondition(queueRemote.items.contains { item in
+            if case .clarify(let request) = item.kind { return request.id == "restored-question" && !request.settled }
+            return false
+        })
+        _ = try await queueRemote.answerClarification(id: "restored-question", answer: #"["A","B"]"#)
+        precondition(queueRemote.items.contains { item in
+            if case .clarify(let request) = item.kind { return request.id == "restored-question" && request.outcome == #"["A","B"]"# }
+            return false
+        })
+        _ = try await queueRemote.send("first")
+        queueCoordinator.draft = "second"
+        queueCoordinator.context = [.text("selected", name: "Selected text")]
+        queueCoordinator.queue()
+        queueCoordinator.draft = "remove me"
+        queueCoordinator.queue()
+        queueCoordinator.draft = "third"
+        queueCoordinator.queue()
+        queueCoordinator.removeQueued(queueCoordinator.queued[1].id)
+        precondition(queueCoordinator.queued.count == 2)
+        try await queueSocket.emit(.object(["session_id": .string("runtime"), "seq": .number(1),
+            "type": .string("message.start"), "payload": .object([:])]))
+        _ = try await queueRemote.stop() // RPC reply is a barrier for the preceding event.
+        let beforeDrain = await queueSocket.sent("prompt.submit")
+        precondition(beforeDrain.count == 1)
+        try await queueSocket.emit(.object(["session_id": .string("runtime"), "seq": .number(2),
+            "type": .string("message.complete"), "payload": .object([:])]))
+        await queueSocket.waitForSent("prompt.submit", count: 2)
+        let queuedSecond = await queueSocket.sent("prompt.submit")[1]["params"]["text"].text
+        precondition(queuedSecond == ChatMessage.user("second", attachments: [.text("selected", name: "Selected text")]).textWithInlinedFiles)
+        try await queueSocket.emit(.object(["session_id": .string("runtime"), "seq": .number(3),
+            "type": .string("message.start"), "payload": .object([:])]))
+        try await queueSocket.emit(.object(["session_id": .string("runtime"), "seq": .number(4),
+            "type": .string("message.complete"), "payload": .object([:])]))
+        await queueSocket.waitForSent("prompt.submit", count: 3)
+        let third = await queueSocket.sent("prompt.submit")[2]["params"]["text"].text
+        precondition(third == "third")
+        queueCoordinator.close()
+        await queueSocket.waitForCancellation()
+        precondition(queueCoordinator.queues.sessions.isEmpty)
         // Exercise the same lifecycle object used by the window delegate and mode picker.
         let modeSocket = ScriptedSocket(), modeFactory = SocketFactory([modeSocket])
         let modeConnection = try HermesConnection(address: host.address,
@@ -192,12 +258,27 @@ import NemoHermes
         await multiSocket.waitForCancellation()
 
         let legacySocket = ScriptedSocket(canonical: false), legacyFactory = SocketFactory([legacySocket])
+        await legacySocket.setSnapshotExtras(["open_requests": .array([.object([
+            "id": .string("restored-batch"), "method": .string("clarify"), "params": .object([
+                "session_id": .string("runtime"), "questions": .array([.object([
+                    "qid": .string("q1"), "question": .string("Which branch?"), "multi_select": .bool(true)
+                ])])
+            ])
+        ])])])
         let legacyConnection = try HermesConnection(address: host.address,
             authentication: .password(username: "alice", password: nil, credentialKey: oldPassword),
             credentialStore: store, configuration: mockConfiguration())
         _ = legacyConnection.gateway(options: .init(socketFactory: { legacyFactory.make($0) }))
         let legacy = HermesSessionController(settings: reloaded, connectionFactory: { legacyConnection })
         try await legacy.openSession(key: "stored")
+        precondition(legacy.items.contains { item in
+            if case .clarify(let request) = item.kind { return request.id == "restored-batch" && !request.settled }
+            return false
+        })
+        try await legacy.answerQuestions(id: "restored-batch", answers: [(id: "q1", answer: #"["main","dev"]"#)])
+        let locks = await legacySocket.sent("clarify.lock")
+        precondition(locks.first?["params"]["question_id"].text == "q1")
+        precondition(locks.first?["params"]["answer"].text == #"["main","dev"]"#)
         try await legacySocket.emitRequest(id: "legacy-approval", method: "approval", sessionID: "runtime")
         try await legacySocket.emitRequest(id: "legacy-question", method: "clarify", sessionID: "runtime")
         _ = try await legacy.stop()
@@ -306,6 +387,25 @@ import NemoHermes
         let snapshot: HermesJSON = .object(["inflight": .object(["started_at": .number(99)])])
         precondition(HermesHistoryProjection.items(history, live: live, snapshot: snapshot, inFlightUserID: "live") == live)
         precondition(HermesHistoryProjection.items(history, live: live).count == 4)
+    }
+
+    private static func queueAndContextTests() {
+        let first = HermesQueuedPrompt(text: "one", files: [])
+        let second = HermesQueuedPrompt(text: "two", files: [])
+        let third = HermesQueuedPrompt(text: "three", files: [])
+        var queues = HermesPromptQueues()
+        queues.append(first, session: "work")
+        queues.append(second, session: "work")
+        queues.append(third, session: "work")
+        queues.append(second, session: "personal")
+        queues.remove(second.id, session: "work")
+        precondition(queues.items(for: "work").map(\.text) == ["one", "three"])
+        precondition(queues.items(for: "personal").map(\.text) == ["two"])
+        queues.clear()
+        precondition(queues.sessions.isEmpty)
+        let chips: [AIAttachment] = [.text("Text", name: "Selected text"), .text("App: Editor", name: "Front app: Editor")]
+        let actual = ChatMessage.user("Question", attachments: chips).textWithInlinedFiles
+        precondition(actual == "<file name=\"Selected text\">\nText\n</file>\n\n<file name=\"Front app: Editor\">\nApp: Editor\n</file>\n\nQuestion")
     }
 }
 

@@ -198,4 +198,49 @@ import NemoHermes
         for frame in frames { reducer.apply(frame) }
         #expect(reducer.items.map(\.kind) == [.assistant("Partial", streaming: false), .turn(.error("Failed"))])
     }
+
+    @Test func pendingRestoreAndSettledOutcomesAreDeduplicated() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        let approval: HermesJSON = .object(["request_id": .string("a"), "command": .string("rm file")])
+        reducer.restorePendingApprovals(.object(["approvals": .array([approval])]), generation: 3)
+        reducer.restorePendingApprovals(.object(["approvals": .array([approval])]), generation: 3)
+        #expect(reducer.items.count == 1)
+        guard case .approval(let pending) = reducer.items[0].kind else { Issue.record("Expected approval"); return }
+        #expect(pending.id == "a" && pending.generation == 3 && !pending.settled)
+        reducer.settleRequest(id: "a", approval: true, outcome: "deny")
+        reducer.settleRequest(id: "a", approval: true)
+        guard case .approval(let settled) = reducer.items[0].kind else { Issue.record("Expected approval"); return }
+        #expect(settled.settled && settled.outcome == "deny")
+        reducer.settleRequest(id: "late", approval: true)
+        reducer.restorePendingApprovals(.object(["approvals": .array([.object(["request_id": .string("late")])])]))
+        #expect(reducer.items.count == 1)
+    }
+
+    @Test func clarificationLifecycleKeepsChosenAnswerWhenSettlementArrivesFirst() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "clarify.request", .object(["prompt_id": .string("c"), "question": .string("Which?"),
+            "choices": .array([.string("A"), .string("B")]), "multi_select": .bool(true)])))
+        reducer.apply(event(2, "clarify.settled", .object(["prompt_id": .string("c")])))
+        reducer.settleRequest(id: "c", approval: false, outcome: "[\"A\",\"B\"]")
+        guard case .clarify(let result) = reducer.items.first?.kind else { Issue.record("Expected clarification"); return }
+        #expect(result.settled && result.outcome == "[\"A\",\"B\"]")
+        #expect(result.payload["multi_select"].flag == true)
+    }
+
+    @Test func contextGaugeUsesUsageFieldsAndHandlesMissingAndOverflow() {
+        var reducer = HermesTurnReducer(sessionID: "runtime")
+        reducer.apply(event(1, "session.usage", .object(["usage": .object([
+            "context_used": .number(125), "context_max": .number(1000), "input": .number(200), "output": .number(12)
+        ])])))
+        #expect(reducer.usage?.fraction == 0.125 && reducer.usage?.input == 200 && reducer.usage?.output == 12)
+        reducer.apply(event(2, "session.usage", .object(["usage": .object(["context_used": .number(1200)])])))
+        #expect(reducer.usage?.fraction == 1.2)
+        reducer.apply(event(3, "session.usage", .object(["usage": .object(["context_max": .number(0)])])))
+        #expect(reducer.usage?.fraction == nil)
+        reducer.apply(event(4, "session.usage", .object(["context_length": .number(2000), "last_prompt_tokens": .number(500)])))
+        #expect(reducer.usage?.fraction == 0.25)
+        reducer.apply(event(5, "session.usage", .object(["context_length": .number(2000), "last_prompt_tokens": .number(0),
+            "usage": .object(["context_used": .number(1000), "context_max": .number(2000)])])))
+        #expect(reducer.usage?.fraction == 0.5)
+    }
 }

@@ -7,6 +7,7 @@ public enum HermesREST: Sendable {
     case login(username: String, password: String)
     case sessionList(profile: String, offset: Int, archived: Bool = false)
     case sessionMessages(key: String, profile: String, offset: Int? = nil)
+    case uploadImage(profile: String, filename: String, dataURL: String)
 
     func request(base: URL) throws -> URLRequest {
         let path: String
@@ -23,6 +24,7 @@ public enum HermesREST: Sendable {
             guard !key.isEmpty, key.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "_-".unicodeScalars.contains($0) })
             else { throw HermesError.invalidAddress }
             path = "api/sessions/\(key)/messages"
+        case .uploadImage: path = "api/chat/image-upload"
         }
         var components = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)
         if case .profileTicket(let profile) = self {
@@ -48,6 +50,10 @@ public enum HermesREST: Sendable {
                 ])
             }
         }
+        if case .uploadImage(let profile, _, _) = self {
+            guard !profile.isEmpty else { throw HermesError.invalidAddress }
+            components?.queryItems = [URLQueryItem(name: "profile", value: profile)]
+        }
         guard let url = components?.url else { throw HermesError.invalidAddress }
         var request = URLRequest(url: url)
         switch self {
@@ -61,6 +67,10 @@ public enum HermesREST: Sendable {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data("{}".utf8)
+        case .uploadImage(_, let filename, let dataURL):
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(HermesJSON.object(["filename": .string(filename), "data_url": .string(dataURL)]))
         default: break
         }
         return request
