@@ -150,6 +150,9 @@ actor ScriptedSocket: HermesSocket {
     }
     func setBeforeReplay(_ events: [HermesJSON]) { beforeReplay = events }
     func setRefusal(_ method: String) { refusalMethod = method }
+    var refusalError: HermesJSON?
+    /// Refuse `method` with an exact Hermes error object (e.g. AuthorityRefusal's `{code, message, data: {reason}}`).
+    func setRefusal(_ method: String, error: HermesJSON) { refusalMethod = method; refusalError = error }
     func setPendingApprovals(_ approvals: [HermesJSON]) { pendingApprovals = approvals }
     func setSnapshotExtras(_ extras: [String: HermesJSON]) { snapshotExtras = extras }
     func setProfiles(_ profiles: [HermesJSON], projects: [String: [HermesJSON]] = [:]) {
@@ -209,7 +212,7 @@ actor ScriptedSocket: HermesSocket {
         for (_, _, continuation) in countReady { continuation.resume() }
         guard frame["id"].integer != nil else { return }
         if method == refusalMethod {
-            try enqueue(.object(["id": frame["id"], "error": .object([
+            try enqueue(.object(["id": frame["id"], "error": refusalError ?? .object([
                 "code": .number(409), "data": .object(["reason": .string("stale_generation"), "execution_generation": .number(4)])
             ])]))
             return

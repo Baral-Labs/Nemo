@@ -57,6 +57,8 @@ public enum HermesCall: Equatable, Sendable {
     case clarifyLock(requestID: String, questionID: String, answer: String)
     case clientCapabilities
     case commandsCatalog(sessionID: String)
+    /// A Hermes plugin JSON-RPC method (``plugin.<plugin_id>.<name>``) served by an installed plugin.
+    case pluginRPC(method: String, params: [String: HermesJSON])
 
     public var method: String {
         switch self {
@@ -86,6 +88,7 @@ public enum HermesCall: Equatable, Sendable {
         case .clarifyLock: "clarify.lock"
         case .clientCapabilities: "client.capabilities"
         case .commandsCatalog: "commands.catalog"
+        case .pluginRPC(let method, _): method
         }
     }
 
@@ -171,6 +174,9 @@ public enum HermesCall: Equatable, Sendable {
             p = ["request_id": .string(request), "question_id": .string(question), "answer": .string(answer)]
         case .clientCapabilities: p = ["server_requests": .bool(true)]
         case .commandsCatalog(let id): p = ["session_id": .string(id)]
+        case .pluginRPC(let method, let params):
+            guard method.hasPrefix("plugin.") else { throw HermesError.unsupported }
+            p = params
         }
         return p
     }

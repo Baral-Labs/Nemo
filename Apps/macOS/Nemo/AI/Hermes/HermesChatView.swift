@@ -174,6 +174,11 @@ private struct HermesChatDetail: View {
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Menu("Hermes", systemImage: "ellipsis.circle") {
+                    Toggle("Let this Hermes server read this Mac's upcoming calendar events",
+                           isOn: Binding(get: { remote.remoteCapabilitiesEnabled }, set: { remote.remoteCapabilitiesEnabled = $0 }))
+                        .disabled(!remote.remoteCapabilitiesAvailable)
+                        .help("Off by default, separately for each server. Read-only, only while this Chat is open; macOS Calendar permission still applies.")
+                    Text("Calendar access: \(remote.remoteStatus.label)")
                     Button("Hermes memory (on your server)…", systemImage: "brain") { showingMemory = true }
                         .disabled(remote.state != .connected || coordinator.selectedID == nil)
                     Button("Open in Dashboard", systemImage: "safari") {

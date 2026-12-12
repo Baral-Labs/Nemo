@@ -1,4 +1,5 @@
 import Foundation
+import NemoCore
 import NemoHermes
 import Observation
 
@@ -201,7 +202,7 @@ final class HermesSessionController {
             _ = try await temporary.call(.sessionClose(runtime: runtime))
             temporary.close()
             if selected {
-                session?.close(); session = nil; sessionGateway = nil
+                stopRemote(); session?.close(); session = nil; sessionGateway = nil
                 state = .failed
             }
             _ = try await gateway.call(.sessionDelete(profile: profile, key: key))
@@ -216,7 +217,7 @@ final class HermesSessionController {
         // Let an in-flight read finish; cancelling a gateway RPC retires its socket.
         refreshTask = nil; refreshAgain = false
         let owner = generation
-        session?.close()
+        stopRemote(); session?.close()
         session = nil; sessionGateway = nil
         reducer = nil; snapshot = nil; history = nil; historyError = nil; serverRequests = []; modelOptions = []; lastError = nil
         suggestions = []; catalogRevision += 1
@@ -268,6 +269,7 @@ final class HermesSessionController {
                 if recovery.reset { self.adoptReplayBoundary(recovery) }
                 self.lastError = nil
                 self.state = .connected
+                self.syncRemote()
                 self.restorePending(session: current)
                 self.refreshModelOptions(session: current)
                 self.refreshCatalog(session: current)
@@ -279,6 +281,7 @@ final class HermesSessionController {
             apply(recovery, session: current)
             adoptReplayBoundary(recovery)
             state = .connected
+            syncRemote()
             await loadPending(session: current)
             try check(owner)
             refreshModelOptions(session: current)
@@ -500,7 +503,7 @@ final class HermesSessionController {
         refreshTask?.cancel(); refreshTask = nil; refreshAgain = false
         removeListObservers()
         if let settingsObserver { settings.removeObserver(settingsObserver); self.settingsObserver = nil }
-        session?.close(); session = nil; sessionGateway = nil
+        stopRemote(); session?.close(); session = nil; sessionGateway = nil
         connection?.retire(); connection = nil; connectionConfiguration = nil
         sessions = []; projects = .null; snapshot = nil; history = nil; historyError = nil; serverRequests = []; reducer = nil; modelOptions = []; suggestions = []; lastError = nil
         modelOptionsRevision += 1
@@ -517,7 +520,7 @@ final class HermesSessionController {
             try check(owner)
             return connection
         }
-        session?.close(); session = nil; sessionGateway = nil
+        stopRemote(); session?.close(); session = nil; sessionGateway = nil
         removeListObservers()
         connection?.retire()
         let connection = try connectionFactory()
@@ -716,6 +719,68 @@ final class HermesSessionController {
 
     private func hasServerRequest(_ id: String) -> Bool {
         serverRequests.contains { $0["id"].text == id }
+    }
+
+    // MARK: Remote read-only capabilities: per-server opt-in (default OFF), advertised only while this Chat session is connected.
+    static let remoteDeviceKey = "hermes.remoteCapabilities.deviceID"
+    @ObservationIgnored private var remoteBridge: HermesRemoteCapabilityBridge?
+    @ObservationIgnored private let remoteHost = RemoteCapabilityHost(executor: CalendarRemoteExecutor())
+    @ObservationIgnored private let remoteConsent = RemoteCapabilityConsent()
+    private(set) var remoteStatus: RemoteCapabilityStatus = .off
+    /// Bumped on consent changes so SwiftUI re-reads `remoteCapabilitiesEnabled`.
+    private var remoteConsentRevision = 0
+
+    /// Consent for the CURRENTLY configured server only; a different host/install starts off.
+    private var remoteServerKey: String? {
+        RemoteCapabilityConsent.serverKey(url: settings.configuration.dashboardURL, installID: settings.configuration.expectedInstallID)
+    }
+    var remoteCapabilitiesAvailable: Bool { remoteServerKey != nil }
+    var remoteCapabilitiesEnabled: Bool {
+        get { _ = remoteConsentRevision; return remoteConsent.isEnabled(for: remoteServerKey) }
+        set { remoteConsent.set(newValue, for: remoteServerKey); remoteConsentRevision += 1; syncRemote() }
+    }
+
+    /// (Re)registers with a fresh registration id (never replays), or withdraws when off/not connected.
+    /// Registration outcome is surfaced in `remoteStatus` (never swallowed).
+    private func syncRemote() {
+        stopRemote()
+        let enabled = remoteCapabilitiesEnabled
+        remoteHost.isEnabled = enabled
+        guard enabled else { remoteStatus = .off; return }
+        guard state == .connected, let gateway = sessionGateway, let runtime = session?.runtimeID else {
+            remoteStatus = .waitingForConnection; return
+        }
+        let bridge = HermesRemoteCapabilityBridge(gateway: gateway, sessionID: runtime,
+                                                  deviceID: Self.remoteDeviceID(), host: remoteHost)
+        remoteBridge = bridge
+        remoteStatus = .registering
+        bridge.onStateChange = { [weak self, weak bridge] state in
+            guard let self, let bridge, self.remoteBridge === bridge else { return }
+            switch state {
+            case .registered: self.remoteStatus = .ready
+            case .registering: self.remoteStatus = .registering
+            case .failed(let code): self.remoteStatus = .failed(code)
+            case .idle: break
+            }
+        }
+        Task { @MainActor [weak self] in
+            do { try await bridge.start() } catch {
+                guard let self, self.remoteBridge === bridge else { return }
+                if case .failed = self.remoteStatus {} else {
+                    self.remoteStatus = .failed((error as? RemoteFailure)?.code ?? "transport")
+                }
+            }
+        }
+    }
+
+    private func stopRemote() { remoteBridge?.onStateChange = nil; remoteBridge?.stop(); remoteBridge = nil; remoteHost.cancelAll() }
+
+    /// Random, non-identifying id for this Mac's Nemo install (not a hardware id, not a secret).
+    private static func remoteDeviceID() -> String {
+        if let id = UserDefaults.standard.string(forKey: remoteDeviceKey), id.count == 32 { return id }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        UserDefaults.standard.set(id, forKey: remoteDeviceKey)
+        return id
     }
 
     private func check(_ owner: Int) throws {

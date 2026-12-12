@@ -63,6 +63,7 @@ struct HermesNativeSocket: HermesSocket {
     private struct Pending {
         let continuation: CheckedContinuation<HermesJSON, Error>
         let deadline: Task<Void, Never>
+        var method = ""
     }
     private var pending: [Int: Pending] = [:]
     private var observers: [UUID: @MainActor (HermesJSON) -> Void] = [:]
@@ -138,7 +139,7 @@ struct HermesNativeSocket: HermesSocket {
                     guard let self, self.generation == owner, self.pending[id] != nil else { return }
                     self.end(HermesError.transport, state: .stale)
                 }
-                pending[id] = Pending(continuation: continuation, deadline: deadline)
+                pending[id] = Pending(continuation: continuation, deadline: deadline, method: call.method)
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == owner, self.pending[id] != nil else { return }
                     do { try await socket.send(.string(text)) }
@@ -290,6 +291,9 @@ struct HermesNativeSocket: HermesSocket {
             if speaksCanonicalProtocol, let reason {
                 entry.continuation.resume(throwing: HermesFenceRefusal(reason: reason, revision: data["revision"].integer,
                                                                         generation: data["execution_generation"].integer))
+            } else if entry.method.hasPrefix("plugin."), let pluginReason = data["reason"].text, !pluginReason.isEmpty {
+                // Plugin RPC refusals (e.g. session:control denied) keep Hermes' reason for the caller.
+                entry.continuation.resume(throwing: HermesPluginRefusal(code: code, reason: pluginReason))
             } else { entry.continuation.resume(throwing: HermesError.rejected(code)) }
         } else if frame["result"] != .null { entry.continuation.resume(returning: frame["result"]) }
         else { entry.continuation.resume(throwing: HermesError.unsupported) }

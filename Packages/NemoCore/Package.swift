@@ -19,6 +19,8 @@ let package = Package(
         .target(name: "NemoMCP", dependencies: ["NemoAgent", "NemoAI", "NemoCore"]),
         .testTarget(name: "NemoCoreTests", dependencies: ["NemoCore"]),
         .testTarget(name: "NemoHermesTests", dependencies: ["NemoHermes"], resources: [.process("Fixtures")]),
+        // Test-only executable (no product): Swift client for integrations/hermes-nemo/verify_swift_e2e.py.
+        .executableTarget(name: "NemoHermesE2EClient", dependencies: ["NemoHermes", "NemoCore"], path: "Tests/NemoHermesE2EClient"),
         .testTarget(name: "NemoAITests", dependencies: ["NemoAI"]),
         .testTarget(name: "NemoAgentTests", dependencies: ["NemoAgent"]),
         .testTarget(name: "NemoMCPTests", dependencies: ["NemoMCP"]),

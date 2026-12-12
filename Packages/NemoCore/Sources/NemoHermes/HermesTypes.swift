@@ -49,6 +49,13 @@ public enum HermesError: Error, Equatable, Sendable {
     case replayRequiresSnapshot
 }
 
+/// A `plugin.*` JSON-RPC call refused by Hermes before the plugin ran, with Hermes' `error.data.reason`
+/// (for example `permission_denied` when the account may not control the named session).
+public struct HermesPluginRefusal: Error, Equatable, Sendable {
+    public let code: Int
+    public let reason: String
+}
+
 public struct HermesFenceRefusal: Error, Equatable, Sendable {
     public enum Reason: Equatable, Sendable { case generation, revision }
     public let reason: Reason

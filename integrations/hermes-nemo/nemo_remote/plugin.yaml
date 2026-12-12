@@ -1,0 +1,3 @@
+name: nemo_remote
+version: 0.1.0
+description: Session-scoped, read-only capabilities offered by a connected Nemo Mac (opt-in, Chat-open only).

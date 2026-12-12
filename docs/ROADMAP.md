@@ -308,3 +308,11 @@ Let users link their existing Claude (Pro/Max) and OpenAI (ChatGPT Plus/Pro) sub
 - License attribution when reusing MIT-licensed transport code from Hermex inside GPL-3.0 Nemo — document in `THIRD_PARTY_NOTICES.md`.
 - Subscription-backed providers (Claude/OpenAI): official CLI protocols and subscription usage policies can change without notice, and consumer subscriptions are not available via official third-party OAuth on iOS — mitigate by keeping adapters isolated behind `NemoAI`, relying strictly on official CLIs rather than unofficial token scraping, and keeping API-key providers first-class.
 - If 2.0e proceeds, cross-process IPC, Keychain access-group signing, and single-owner deep-link routing add operational complexity compared to single-process window teardown.
+
+## 2.1 Remote read-only capabilities (Nemo → Hermes) — in progress, not shipped
+
+- **Remote machine boundary:** Nemo and Hermes run on different Macs. Nemo only makes an outbound, authenticated connection (the existing Hermes Chat gateway socket; TLS required for remote hosts). Nemo never listens, and the two machines share no files.
+- **Ownership:** Hermes owns reasoning, runs and sessions. Nemo owns local permission checks and running the read. Capabilities are scoped to one connected device and one Hermes session. Nothing goes into a global registry.
+- **Scope:** only allowlisted read tools (the first is upcoming calendar events through EventKit, which never bypasses macOS privacy permissions). The local opt-in is OFF by default. Results are labelled untrusted and carry their source. This is not general approval enforcement.
+- **Server side:** a standalone Hermes plugin in `integrations/hermes-nemo`. It is not installed live.
+- **Deferred:** writes, availability in the background or while Chat is closed, the DSH adapter, a generic agent registry UI and automatic meeting workflows.
