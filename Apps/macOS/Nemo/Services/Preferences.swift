@@ -1,11 +1,8 @@
 import Foundation
 import NemoCore
-import OSLog
 
 /// UserDefaults-backed app preferences.
 enum Preferences {
-    private static let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "Preferences")
-
     enum Key {
         static let popToRootSeconds = "popToRootSeconds"
         static let webSearchEngine = "webSearchEngine"
@@ -22,7 +19,6 @@ enum Preferences {
         static let agentWebAccess = "agentWebAccess"
         static let searxngEndpoint = "searxngEndpoint"
         static let googleSearchEngineID = "googleSearchEngineID"
-        static let safariLinkRouting = "safariLinkRouting"
 
         static let clipboardHistory = "clipboardHistory"
         static let notesEnabled = "notesEnabled"
@@ -139,26 +135,7 @@ enum Preferences {
         )
     }
 
-    static var safariLinkRouting: LinkRoutingConfiguration {
-        get {
-            guard let data = UserDefaults.standard.data(forKey: Key.safariLinkRouting) else {
-                return LinkRoutingConfiguration()
-            }
-            do {
-                return try JSONDecoder().decode(LinkRoutingConfiguration.self, from: data)
-            } catch {
-                logger.error("Could not decode link-routing settings: \(error.localizedDescription, privacy: .public)")
-                return LinkRoutingConfiguration()
-            }
-        }
-        set {
-            do {
-                UserDefaults.standard.set(try JSONEncoder().encode(newValue), forKey: Key.safariLinkRouting)
-            } catch {
-                logger.error("Could not save Safari link-routing settings: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-    }
+    @MainActor static let linkRouting = LinkRoutingStore()
 
     /// Whether copies are recorded for the Clipboard History scope.
     static var clipboardHistory: Bool {

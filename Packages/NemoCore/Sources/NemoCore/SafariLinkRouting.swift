@@ -11,6 +11,11 @@ public enum SafariProfileMatcher {
             self.title = title
             self.isInNewWindowSubmenu = isInNewWindowSubmenu
         }
+
+        public var isDefaultWindow: Bool {
+            !isInNewWindowSubmenu && title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("New Window") == .orderedSame
+        }
     }
 
     public enum MenuMatch: Equatable, Sendable {
@@ -56,11 +61,7 @@ public enum SafariProfileMatcher {
         }
 
         let target = profile.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedDefault = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isDefaultTarget =
-            target.compare(trimmedDefault, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            || target.compare(LinkRoutingConfiguration.defaultProfile, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        guard isDefaultTarget, !knownProfiles.isEmpty else { return nil }
+        guard !knownProfiles.isEmpty, isDefault(target, defaultProfile: defaultProfile) else { return nil }
 
         let otherProfiles = knownProfiles.filter {
             $0.compare(target, options: [.caseInsensitive, .diacriticInsensitive]) != .orderedSame
@@ -135,22 +136,19 @@ public enum SafariProfileMatcher {
 
         // 4. Single-profile Safari fallback: when Safari exposes no named profiles at all and the
         // requested profile is the default profile, open a regular "New Window".
-        if available.isEmpty {
-            let trimmedDefault = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isDefaultRequest =
-                target.compare(trimmedDefault, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ||
-                target.compare(LinkRoutingConfiguration.defaultProfile, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            if isDefaultRequest,
-               let idx = candidates.firstIndex(where: {
-                   !$0.isInNewWindowSubmenu &&
-                   $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                       .caseInsensitiveCompare("New Window") == .orderedSame
-               }) {
-                return .matched(index: idx)
-            }
+        if available.isEmpty, isDefault(target, defaultProfile: defaultProfile),
+           let idx = candidates.firstIndex(where: { $0.isDefaultWindow }) {
+            return .matched(index: idx)
         }
 
         return .notFound(availableProfiles: available)
+    }
+
+    private static func isDefault(_ target: String, defaultProfile: String) -> Bool {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let trimmed = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return target.compare(trimmed, options: options) == .orderedSame
+            || target.compare(LinkRoutingConfiguration.defaultProfile, options: options) == .orderedSame
     }
 
     public static func availableProfiles(in candidates: [MenuCandidate]) -> [String] {

@@ -1,29 +1,21 @@
 import AppKit
 import NemoCore
+import Observation
 import OSLog
 
-extension Notification.Name {
-    static let linkRoutingStatusChanged = Notification.Name("com.baral-labs.nemo.linkRoutingStatusChanged")
-}
-
 /// Entry point for web links. Picks the browser and profile from the routing rules, then opens the link.
-@MainActor
+@MainActor @Observable
 final class LinkRouter {
-    static let shared = LinkRouter(launcher: WorkspaceLinkLauncher())
+    static let shared = LinkRouter()
 
     var openRoutingSettings: (() -> Void)?
-    private(set) var lastError: String? {
-        didSet { NotificationCenter.default.post(name: .linkRoutingStatusChanged, object: nil) }
-    }
+    private(set) var lastError: String?
 
-    private let launcher: any LinkBrowserLaunching
+    private let launcher = WorkspaceLinkLauncher()
     private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "LinkRouting")
-    private var queue: [(url: URL, sourceAppBundleID: String?)] = []
-    private var isDraining = false
+    @ObservationIgnored private var queue: [(url: URL, sourceAppBundleID: String?)] = []
 
-    init(launcher: any LinkBrowserLaunching) {
-        self.launcher = launcher
-    }
+    private init() {}
 
     var isDefaultBrowser: Bool {
         guard let url = URL(string: "https://example.com"),
@@ -34,12 +26,8 @@ final class LinkRouter {
         return bundleIdentifier == AppIdentity.bundleIdentifier
     }
 
-    static var defaultBrowserSettingsURL: URL {
-        URL(string: "x-apple.systempreferences:com.apple.preference.desktop")!
-    }
-
     func openDefaultBrowserSettings() {
-        if !NSWorkspace.shared.open(Self.defaultBrowserSettingsURL) {
+        if !NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.desktop")!) {
             logger.error("Could not open Default Web Browser settings")
         }
     }
@@ -48,12 +36,11 @@ final class LinkRouter {
     func preview(
         _ url: URL,
         sourceAppBundleID: String? = nil,
-        configuration: LinkRoutingConfiguration = Preferences.safariLinkRouting
+        configuration: LinkRoutingConfiguration = Preferences.linkRouting.configuration ?? LinkRoutingConfiguration()
     ) throws -> LinkRoute {
-        try LinkRouteResolver.resolve(
+        try configuration.resolve(
             url,
             sourceAppBundleID: sourceAppBundleID,
-            configuration: configuration,
             selfBundleID: AppIdentity.bundleIdentifier,
             launcher: launcher
         )
@@ -62,16 +49,15 @@ final class LinkRouter {
     /// `sourceAppBundleID` is the app that sent the link, or `nil` when it is unknown.
     func handle(_ url: URL, sourceAppBundleID: String?) {
         queue.append((url, sourceAppBundleID))
-        guard !isDraining else { return }
-        isDraining = true
-        Task { [weak self] in
-            await self?.drain()
-        }
+        if queue.count == 1 { Task { await drain() } }
     }
 
     private func drain() async {
-        while !queue.isEmpty {
-            let (url, sourceAppBundleID) = queue.removeFirst()
+        // Keep the current link in the queue across awaits so a reentrant handle() only appends.
+        var index = 0
+        while index < queue.count {
+            let (url, sourceAppBundleID) = queue[index]
+            index += 1
             do {
                 let route = try preview(url, sourceAppBundleID: sourceAppBundleID)
                 try await route.open(url, with: launcher)
@@ -87,37 +73,30 @@ final class LinkRouter {
                 openRoutingSettings?()
             }
         }
-        isDraining = false
+        queue.removeAll()
     }
 }
 
-/// Opens links with NSWorkspace. Chromium browsers get profile arguments, so this works whether or not they are running.
 @MainActor
-struct WorkspaceLinkLauncher: LinkBrowserLaunching {
-    func isInstalled(bundleID: String) -> Bool {
-        appURL(for: bundleID) != nil
-    }
-
-    func openChromium(bundleID: String, arguments: [String]) async throws {
-        guard let appURL = appURL(for: bundleID) else { throw LinkRouteError.noBrowserAvailable }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        configuration.arguments = arguments
-        _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
-    }
-
-    func openApp(bundleID: String, url: URL) async throws {
-        guard let appURL = appURL(for: bundleID) else { throw LinkRouteError.noBrowserAvailable }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration)
-    }
-
-    func openSafari(profile: String?, url: URL) async throws {
-        try await SafariLinkRoutingService.shared.open(url, profile: profile)
-    }
-
-    private func appURL(for bundleID: String) -> URL? {
+private struct WorkspaceLinkLauncher: LinkBrowserLaunching {
+    func applicationURL(for bundleID: String) -> URL? {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+    }
+
+    func openChromium(at application: URL, arguments: [String]) async throws {
+        let configuration = NSWorkspace.OpenConfiguration()
+        // Launch Services only passes arguments to a new process. Chromium forwards them
+        // to its existing browser process when the browser is already running.
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = arguments
+        _ = try await NSWorkspace.shared.openApplication(at: application, configuration: configuration)
+    }
+
+    func openApp(at application: URL, url: URL) async throws {
+        try await NSWorkspace.shared.open([url], withApplicationAt: application, configuration: .init())
+    }
+
+    func openSafari(at application: URL, profile: String, defaultProfile: String, url: URL) async throws {
+        try await SafariLinkRoutingService.shared.open(url, at: application, profile: profile, defaultProfile: defaultProfile)
     }
 }

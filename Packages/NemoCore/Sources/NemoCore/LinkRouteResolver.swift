@@ -1,48 +1,33 @@
 import Foundation
 
-/// Opens a routed link in a browser. The app implements this with NSWorkspace and Safari; tests inject a fake.
 @MainActor
 public protocol LinkBrowserLaunching {
-    func isInstalled(bundleID: String) -> Bool
-    /// Launches a Chromium-family browser with command-line arguments. Works whether or not it is running.
-    func openChromium(bundleID: String, arguments: [String]) async throws
-    /// Hands the link to an app that has no profile support.
-    func openApp(bundleID: String, url: URL) async throws
-    /// Opens the link in Safari. A `nil` profile opens it in Safari's current window.
-    func openSafari(profile: String?, url: URL) async throws
+    func applicationURL(for bundleID: String) -> URL?
+    func openChromium(at application: URL, arguments: [String]) async throws
+    func openApp(at application: URL, url: URL) async throws
+    func openSafari(at application: URL, profile: String, defaultProfile: String, url: URL) async throws
 }
 
-/// A link's resolved destination, before anything is launched.
-public struct LinkRoute: Equatable, Sendable {
-    public let plan: LinkLaunchPlan
-    public let browserName: String
-    /// Why the link went somewhere other than the matching rule's target, in plain language. `nil` when there was no fallback.
+/// The application URL and Safari default belong to the same snapshot as the selected target.
+public struct LinkRoute: Sendable {
+    public let target: LinkRoutingTarget
     public let fallbackNotice: String?
+    fileprivate let application: URL
+    fileprivate let safariDefault: String
 
-    public init(plan: LinkLaunchPlan, browserName: String, fallbackNotice: String? = nil) {
-        self.plan = plan
-        self.browserName = browserName
-        self.fallbackNotice = fallbackNotice
-    }
+    public var browserName: String { target.browser?.name ?? "another browser" }
 
     @MainActor
     public func open(_ url: URL, with launcher: any LinkBrowserLaunching) async throws {
-        switch plan {
-        case .safari(let profile):
-            try await launcher.openSafari(profile: profile, url: url)
-        case .chromium(let bundleID, let profileDirectory):
-            try await launcher.openChromium(
-                bundleID: bundleID,
-                arguments: Self.chromiumArguments(profileDirectory: profileDirectory, url: url)
-            )
-        case .app(let bundleID):
-            try await launcher.openApp(bundleID: bundleID, url: url)
+        switch (target.kind, target.launchProfile) {
+        case (.safari, let profile?):
+            try await launcher.openSafari(at: application, profile: profile, defaultProfile: safariDefault, url: url)
+        case (.chromium, let directory?):
+            let arguments = ["--profile-directory=\(directory)", url.absoluteString]
+            try await launcher.openChromium(at: application, arguments: arguments)
+        default:
+            try await launcher.openApp(at: application, url: url)
         }
-    }
-
-    /// Arguments that select a Chromium profile directory and open the link in it.
-    public static func chromiumArguments(profileDirectory: String, url: URL) -> [String] {
-        ["--profile-directory=\(profileDirectory)", url.absoluteString]
     }
 }
 
@@ -50,62 +35,42 @@ public enum LinkRouteError: LocalizedError, Equatable {
     case noBrowserAvailable
 
     public var errorDescription: String? {
-        switch self {
-        case .noBrowserAvailable:
-            "Nemo couldn't find a browser to open this link. Install Safari, or choose an installed browser in Settings › Routing."
-        }
+        "Nemo couldn't find a browser to open this link. Install Safari, or choose an installed browser in Settings › Routing."
     }
 }
 
-public enum LinkRouteResolver {
-    /// Chooses the browser and profile for `url`. If the rule's browser is missing or is Nemo itself, uses the
-    /// default target, then Safari. Throws only when no browser at all can open the link.
+extension LinkRoutingConfiguration {
+    /// Try the matching rule, then the default, then Safari. Never send a link back to Nemo.
     @MainActor
-    public static func resolve(
+    public func resolve(
         _ url: URL,
         sourceAppBundleID: String?,
-        configuration: LinkRoutingConfiguration,
         selfBundleID: String,
         launcher: any LinkBrowserLaunching
     ) throws -> LinkRoute {
-        let requested = configuration.enabled
-            ? configuration.target(for: url, sourceAppBundleID: sourceAppBundleID)
-            : .safari()
-        var candidates = [requested]
-        if configuration.enabled {
-            candidates.append(configuration.defaultTarget)
-        }
-        candidates.append(.safari())
-
-        var firstProblem: String?
-        for (index, candidate) in candidates.enumerated() {
-            if let problem = unusableReason(for: candidate.browserBundleID, selfBundleID: selfBundleID, launcher: launcher) {
-                firstProblem = firstProblem ?? problem
+        let requested = enabled ? target(for: url, sourceAppBundleID: sourceAppBundleID) : .safari()
+        var problem: String?
+        var tried: Set<String> = []
+        for candidate in enabled ? [requested, defaultTarget, .safari()] : [requested] {
+            let id = candidate.browserBundleID
+            guard tried.insert(id.lowercased()).inserted else { continue }
+            if id.caseInsensitiveCompare(selfBundleID) == .orderedSame {
+                problem = problem ?? "Links can't be opened in Nemo itself."
                 continue
             }
-            let name = LinkRoutingBrowsers.name(forBundleID: candidate.browserBundleID) ?? "another browser"
-            let notice = index == 0 ? nil : "\(firstProblem ?? "") Nemo opened the link in \(name) instead."
+            guard let application = launcher.applicationURL(for: id) else {
+                problem = problem ?? "\(candidate.browser?.name ?? "The selected app") isn't installed."
+                continue
+            }
+            let name = candidate.browser?.name ?? "another browser"
+            let safariDefault = defaultTarget.kind == .safari ? defaultTarget.profile : nil
             return LinkRoute(
-                plan: LinkLaunchPlan(
-                    target: candidate,
-                    installedKind: LinkRoutingBrowsers.kind(forBundleID: candidate.browserBundleID)
-                ),
-                browserName: name,
-                fallbackNotice: notice
+                target: candidate,
+                fallbackNotice: problem.map { "\($0) Nemo opened the link in \(name) instead." },
+                application: application,
+                safariDefault: safariDefault ?? Self.defaultProfile
             )
         }
         throw LinkRouteError.noBrowserAvailable
-    }
-
-    @MainActor
-    private static func unusableReason(for bundleID: String, selfBundleID: String, launcher: any LinkBrowserLaunching) -> String? {
-        if bundleID.caseInsensitiveCompare(selfBundleID) == .orderedSame {
-            return "Links can't be opened in Nemo itself."
-        }
-        if !launcher.isInstalled(bundleID: bundleID) {
-            let name = LinkRoutingBrowsers.name(forBundleID: bundleID) ?? "The selected app"
-            return "\(name) isn't installed."
-        }
-        return nil
     }
 }

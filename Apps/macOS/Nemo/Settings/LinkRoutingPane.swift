@@ -4,18 +4,20 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct LinkRoutingSettingsView: View {
-    @State private var configuration = Preferences.safariLinkRouting
-    @State private var isDefaultBrowser = LinkRouter.shared.isDefaultBrowser
-    @State private var lastError = LinkRouter.shared.lastError
-    @State private var safariProfiles: [String] = []
-    @State private var chromiumProfiles: [String: [ProfileOption]] = [:]
+    @State private var configuration = Preferences.linkRouting.configuration ?? LinkRoutingConfiguration()
+    @State private var settingsError: String?
+    @State private var isDefaultBrowser = false
+    @State private var browsers: [LinkAppInfo] = []
+    @State private var safariProfiles: [LinkProfileOption] = []
+    @State private var chromiumProfiles: [String: [LinkProfileOption]] = [:]
+    @State private var refreshID = 0
     @State private var isDetectingProfiles = false
     @State private var profileDiscoveryMessage: String?
     @State private var testURL = ""
 
     var body: some View {
         SettingsForm(pane: .routing) {
-            if let lastError {
+            if let lastError = settingsError ?? LinkRouter.shared.lastError {
                 Section {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -36,16 +38,13 @@ struct LinkRoutingSettingsView: View {
                     } else {
                         Button("Open Default Browser Settings…") {
                             LinkRouter.shared.openDefaultBrowserSettings()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                isDefaultBrowser = LinkRouter.shared.isDefaultBrowser
-                            }
                         }
                     }
                 }
                 Toggle("Use link routing", isOn: $configuration.enabled)
                 LinkTargetPickers(
                     target: $configuration.defaultTarget,
-                    browsers: browserChoices(for: configuration.defaultTarget.browserBundleID),
+                    browsers: browsers,
                     profileOptions: profileOptions(for:)
                 )
                 if isDetectingProfiles {
@@ -68,7 +67,7 @@ struct LinkRoutingSettingsView: View {
             } header: {
                 Text("Nemo Browser")
             } footer: {
-                SettingsFooter("In System Settings, choose Nemo as the default web browser so links from Mail, Slack, Notes and other apps pass through this router. macOS confirms the two web schemes separately when apps request them directly, so Nemo lets you choose once in one screen. Links open in the default browser unless a rule matches. With routing off, every link opens in Safari without profile changes.")
+                SettingsFooter("Choose Nemo as your default web browser in System Settings. Links open in the browser you select here unless a rule matches. With routing off, links open in Safari without switching profiles.")
             }
 
             Section {
@@ -79,7 +78,7 @@ struct LinkRoutingSettingsView: View {
                 ForEach($configuration.rules) { $rule in
                     RuleRow(
                         rule: $rule,
-                        browsers: browserChoices(for: rule.target.browserBundleID),
+                        browsers: browsers,
                         profileOptions: profileOptions(for:),
                         moveUp: { move(ruleID: rule.id, offset: -1) },
                         moveDown: { move(ruleID: rule.id, offset: 1) },
@@ -92,14 +91,15 @@ struct LinkRoutingSettingsView: View {
             } header: {
                 Text("Website Rules")
             } footer: {
-                SettingsFooter("The first matching rule wins. A domain also matches its subdomains. Use *.example.com to match subdomains without matching the root domain. “From app” limits a rule to links sent by the apps you choose. Profile names must match the browser's own profile names.")
+                SettingsFooter("The first matching rule wins. example.com includes subdomains. Use *.example.com for subdomains only. Choose apps under “From” to limit a rule to links from those apps.")
             }
 
             Section {
                 HStack {
                     TextField("https://example.com/page", text: $testURL)
                         .textFieldStyle(.roundedBorder)
-                    if let outcome = testOutcome {
+                    if let url = testURLValue {
+                        let outcome = testOutcome(for: url)
                         VStack(alignment: .trailing, spacing: 3) {
                             Text(outcome.text)
                                 .padding(.horizontal, 9)
@@ -111,7 +111,7 @@ struct LinkRoutingSettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if !outcome.failed, let url = testURLValue {
+                        if !outcome.failed {
                             Button("Open") {
                                 LinkRouter.shared.handle(url, sourceAppBundleID: nil)
                             }
@@ -140,59 +140,44 @@ struct LinkRoutingSettingsView: View {
             } header: {
                 Text("Permissions")
             } footer: {
-                SettingsFooter("Safari has no public profile-opening command. \(PasteSimulator.profileControlPermissionName) lets Nemo select New [Profile] Window; Safari Automation lets it open the link in the resulting window. Chromium browsers take profiles on the command line and need neither. “Request Safari Access” sends a read-only Apple Event so Safari appears under Nemo in Automation settings.")
+                SettingsFooter("Nemo needs these permissions only to switch Safari profiles and open links in them. Click “Request Safari Access” to show Safari in Automation settings.")
             }
         }
-        .onChange(of: configuration) {
-            Preferences.safariLinkRouting = configuration
+        .disabled(settingsError != nil)
+        .onChange(of: configuration) { previous, updated in
+            if !Preferences.linkRouting.save(updated, replacing: previous) {
+                settingsError = "Your saved rules changed. Reopen Routing to see them."
+            }
         }
         .onAppear {
-            isDefaultBrowser = LinkRouter.shared.isDefaultBrowser
-            lastError = LinkRouter.shared.lastError
-            loadChromiumProfiles()
-            Task { await detectSafariProfiles(launchIfNeeded: false) }
+            if Preferences.linkRouting.configuration == nil {
+                settingsError = "Nemo couldn't read your saved rules. They haven't been changed."
+            }
         }
+        .task { await detectSafariProfiles(launchIfNeeded: false) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshID += 1
+        }
+        .task(id: refreshID) {
             isDefaultBrowser = LinkRouter.shared.isDefaultBrowser
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .linkRoutingStatusChanged)) { _ in
-            lastError = LinkRouter.shared.lastError
+            browsers = LinkRoutingBrowser.supported.compactMap { browser in
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID) else { return nil }
+                return LinkAppInfo(bundleID: browser.bundleID, name: browser.name, icon: NSWorkspace.shared.icon(forFile: url.path))
+            }
+            let profiles = await LinkProfileCache.shared.profiles()
+            if !Task.isCancelled { chromiumProfiles = profiles }
         }
     }
 
-    /// Installed browsers from the supported list. A saved browser that is no longer installed stays selectable, marked as missing.
-    private func browserChoices(for savedBundleID: String) -> [LinkRoutingBrowser] {
-        var choices = LinkRoutingBrowsers.supported.filter { LinkAppInfo.isInstalled(bundleID: $0.bundleID) }
-        if !choices.contains(where: { $0.bundleID.caseInsensitiveCompare(savedBundleID) == .orderedSame }),
-           let saved = LinkRoutingBrowsers.supported.first(where: { $0.bundleID.caseInsensitiveCompare(savedBundleID) == .orderedSame }) {
-            choices.append(LinkRoutingBrowser(bundleID: saved.bundleID, name: "\(saved.name) (not installed)", kind: saved.kind))
-        }
-        return choices
-    }
-
-    private func profileOptions(for bundleID: String) -> [ProfileOption] {
-        switch LinkRoutingBrowsers.kind(forBundleID: bundleID) {
+    private func profileOptions(for bundleID: String) -> [LinkProfileOption] {
+        guard let browser = LinkRoutingBrowser.lookup(bundleID) else { return [] }
+        switch browser.kind {
         case .safari:
-            return safariProfiles.map { ProfileOption(directory: $0, label: $0) }
+            return safariProfiles
         case .chromium:
-            return chromiumProfiles[bundleID.lowercased()] ?? [ProfileOption(directory: "Default", label: "Default")]
+            return chromiumProfiles[browser.bundleID] ?? [.init(id: "Default")]
         case .other:
             return []
-        }
-    }
-
-    private func loadChromiumProfiles() {
-        for browser in LinkRoutingBrowsers.supported where browser.kind == .chromium {
-            guard let definition = LinkRoutingBrowsers.chromiumDefinition(forBundleID: browser.bundleID) else { continue }
-            let options = ChromiumLocalState.profiles(for: definition).map { profile in
-                ProfileOption(
-                    directory: profile.directory,
-                    label: profile.displayName == profile.directory ? profile.directory : "\(profile.displayName) (\(profile.directory))"
-                )
-            }
-            chromiumProfiles[browser.bundleID.lowercased()] = options.isEmpty
-                ? [ProfileOption(directory: "Default", label: "Default")]
-                : options
         }
     }
 
@@ -208,8 +193,7 @@ struct LinkRoutingSettingsView: View {
         return url
     }
 
-    private var testOutcome: (text: String, note: String?, failed: Bool)? {
-        guard let url = testURLValue else { return nil }
+    private func testOutcome(for url: URL) -> (text: String, note: String?, failed: Bool) {
         do {
             let route = try LinkRouter.shared.preview(url, configuration: configuration)
             return (routeLabel(route), route.fallbackNotice, false)
@@ -219,62 +203,38 @@ struct LinkRoutingSettingsView: View {
     }
 
     private func routeLabel(_ route: LinkRoute) -> String {
-        switch route.plan {
-        case .safari(let profile?):
-            return "\(route.browserName) · \(profile)"
-        case .chromium(let bundleID, let directory):
-            let profile = profileOptions(for: bundleID).first { $0.directory == directory }?.label ?? directory
-            return "\(route.browserName) · \(profile)"
-        case .safari, .app:
-            return route.browserName
-        }
+        let target = route.target
+        guard let profile = target.launchProfile else { return route.browserName }
+        let label = profileOptions(for: target.browserBundleID).first { $0.id == profile }?.label ?? profile
+        return "\(route.browserName) · \(label)"
     }
 
     private func move(ruleID: UUID, offset: Int) {
         guard let current = configuration.rules.firstIndex(where: { $0.id == ruleID }) else { return }
         let destination = current + offset
         guard configuration.rules.indices.contains(destination) else { return }
-        configuration.rules.move(fromOffsets: IndexSet(integer: current), toOffset: destination > current ? destination + 1 : destination)
+        configuration.rules.swapAt(current, destination)
     }
 
     private func detectSafariProfiles(launchIfNeeded: Bool) async {
         guard !isDetectingProfiles else { return }
         isDetectingProfiles = true
+        defer { isDetectingProfiles = false }
         profileDiscoveryMessage = nil
         do {
             guard let profiles = try await SafariLinkRoutingService.shared.detectSafariProfiles(launchIfNeeded: launchIfNeeded) else {
                 profileDiscoveryMessage = "Open Safari or click Detect Profiles to load Safari's profiles."
-                isDetectingProfiles = false
                 return
             }
-            safariProfiles = profiles
-            // Safari profile names only apply to Safari targets, so other browsers keep their own profiles.
-            let savedSafariDefault = configuration.defaultTarget.browserBundleID.caseInsensitiveCompare(LinkRoutingBrowsers.safariBundleID) == .orderedSame
-                ? configuration.defaultTarget.profile
-                : nil
-            if let defaultProfile = canonicalProfile(for: savedSafariDefault ?? "", in: profiles) ?? profiles.first {
-                if savedSafariDefault != nil {
-                    configuration.defaultTarget = .safari(profile: defaultProfile)
-                }
-                for index in configuration.rules.indices where configuration.rules[index].target.browserBundleID.caseInsensitiveCompare(LinkRoutingBrowsers.safariBundleID) == .orderedSame {
-                    let ruleProfile = configuration.rules[index].target.profile ?? ""
-                    configuration.rules[index].target = .safari(
-                        profile: canonicalProfile(for: ruleProfile, in: profiles) ?? defaultProfile
-                    )
-                }
-            }
+            // Discovery can be incomplete while Safari starts. Never rewrite saved targets from it.
+            safariProfiles = profiles.map { .init(id: $0) }
             profileDiscoveryMessage = profiles.isEmpty
                 ? "No named Safari profiles were detected."
                 : "Detected \(profiles.count) Safari \(profiles.count == 1 ? "profile" : "profiles")."
+        } catch is CancellationError {
+            return
         } catch {
             profileDiscoveryMessage = error.localizedDescription
-        }
-        isDetectingProfiles = false
-    }
-
-    private func canonicalProfile(for value: String, in profiles: [String]) -> String? {
-        profiles.first {
-            $0.compare(value, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
         }
     }
 }
@@ -312,71 +272,65 @@ private struct LinkRoutingAppControlRow: View {
     }
 }
 
-/// A profile choice: `directory` is what the target stores, `label` is what the user sees.
-private struct ProfileOption: Identifiable, Hashable {
-    let directory: String
-    let label: String
-
-    var id: String { directory }
+private extension LinkProfileOption {
+    var label: String { displayName == id ? id : "\(displayName) (\(id))" }
 }
 
-/// Icons and names for apps, read from Launch Services.
-@MainActor
-private enum LinkAppInfo {
-    static func url(bundleID: String) -> URL? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-    }
+private struct LinkAppInfo {
+    let bundleID: String
+    let name: String
+    let icon: NSImage
 
-    static func isInstalled(bundleID: String) -> Bool {
-        url(bundleID: bundleID) != nil
-    }
-
-    static func name(bundleID: String) -> String {
-        guard let url = url(bundleID: bundleID) else {
-            return LinkRoutingBrowsers.name(forBundleID: bundleID) ?? bundleID
+    @MainActor static func source(_ bundleID: String) -> Self {
+        let workspace = NSWorkspace.shared
+        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else {
+            let name = LinkRoutingBrowser.lookup(bundleID)?.name ?? bundleID
+            return Self(bundleID: bundleID, name: name, icon: workspace.icon(for: .application))
         }
         let name = FileManager.default.displayName(atPath: url.path)
-        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+        return Self(bundleID: bundleID, name: name.hasSuffix(".app") ? String(name.dropLast(4)) : name,
+                    icon: workspace.icon(forFile: url.path))
     }
 
-    static func icon(bundleID: String) -> NSImage {
-        guard let url = url(bundleID: bundleID) else {
-            return NSWorkspace.shared.icon(for: .application)
-        }
-        return NSWorkspace.shared.icon(forFile: url.path)
+    @MainActor var label: some View {
+        Label { Text(name) } icon: { Image(nsImage: icon) }
     }
 }
 
 /// The Browser and Profile menus for one target. Profiles appear only for Safari and Chromium browsers.
 private struct LinkTargetPickers: View {
     @Binding var target: LinkRoutingTarget
-    let browsers: [LinkRoutingBrowser]
-    let profileOptions: (String) -> [ProfileOption]
+    let browsers: [LinkAppInfo]
+    let profileOptions: (String) -> [LinkProfileOption]
 
     var body: some View {
         let options = profileOptions(target.browserBundleID)
-        let kind = LinkRoutingBrowsers.kind(forBundleID: target.browserBundleID)
+        let browserID = target.browser?.bundleID ?? target.browserBundleID
         HStack(spacing: 8) {
             Picker("Browser", selection: browserBinding) {
-                ForEach(browsers) { browser in
-                    Label {
-                        Text(browser.name)
-                    } icon: {
-                        Image(nsImage: LinkAppInfo.icon(bundleID: browser.bundleID))
-                    }
-                    .tag(browser.bundleID)
+                ForEach(browsers, id: \.bundleID) { browser in
+                    browser.label.tag(browser.bundleID)
+                }
+                if !browsers.contains(where: { $0.bundleID == browserID }) {
+                    Text("\(target.browser?.name ?? browserID) (not installed)").tag(browserID)
                 }
             }
             .labelsHidden()
             .frame(maxWidth: 200)
-            if kind == .safari || kind == .chromium {
-                if options.isEmpty {
-                    Text("Detect Safari profiles above")
+            if target.kind != .other {
+                if options.isEmpty && target.profile == nil {
+                    Text("Detect Safari profiles to choose one")
                         .foregroundStyle(.secondary)
                 } else {
                     Picker("Profile", selection: profileBinding) {
+                        if target.profile == nil {
+                            Text("Use default").tag("")
+                        }
                         ForEach(options) { option in
-                            Text(option.label).tag(option.directory)
+                            Text(option.label).tag(option.id)
+                        }
+                        if let saved = target.profile, !options.contains(where: { $0.id == saved }) {
+                            Text(saved).tag(saved)
                         }
                     }
                     .labelsHidden()
@@ -388,16 +342,17 @@ private struct LinkTargetPickers: View {
 
     private var browserBinding: Binding<String> {
         Binding(
-            get: { target.browserBundleID },
+            get: { target.browser?.bundleID ?? target.browserBundleID },
             set: { bundleID in
-                target = LinkRoutingTarget(browserBundleID: bundleID, profile: profileOptions(bundleID).first?.directory)
+                guard bundleID.caseInsensitiveCompare(target.browserBundleID) != .orderedSame else { return }
+                target = LinkRoutingTarget(browserBundleID: bundleID, profile: profileOptions(bundleID).first?.id)
             }
         )
     }
 
     private var profileBinding: Binding<String> {
         Binding(
-            get: { target.profile ?? profileOptions(target.browserBundleID).first?.directory ?? "" },
+            get: { target.profile ?? "" },
             set: { profile in
                 target = LinkRoutingTarget(browserBundleID: target.browserBundleID, profile: profile)
             }
@@ -418,11 +373,12 @@ private struct SourceAppsField: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(bundleIDs, id: \.self) { bundleID in
+                let app = LinkAppInfo.source(bundleID)
                 HStack(spacing: 4) {
-                    Image(nsImage: LinkAppInfo.icon(bundleID: bundleID))
+                    Image(nsImage: app.icon)
                         .resizable()
                         .frame(width: 14, height: 14)
-                    Text(LinkAppInfo.name(bundleID: bundleID))
+                    Text(app.name)
                         .font(.callout)
                     Button {
                         bundleIDs.removeAll { $0 == bundleID }
@@ -431,25 +387,22 @@ private struct SourceAppsField: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Remove \(LinkAppInfo.name(bundleID: bundleID))")
+                    .accessibilityLabel("Remove \(app.name)")
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(.quaternary, in: Capsule())
             }
             Menu {
-                ForEach(runningAppChoices, id: \.bundleID) { app in
+                let choices = runningAppChoices
+                ForEach(choices, id: \.bundleID) { app in
                     Button {
                         bundleIDs.append(app.bundleID)
                     } label: {
-                        Label {
-                            Text(app.name)
-                        } icon: {
-                            Image(nsImage: app.icon)
-                        }
+                        app.label
                     }
                 }
-                if !runningAppChoices.isEmpty {
+                if !choices.isEmpty {
                     Divider()
                 }
                 Button("Choose App…") {
@@ -465,22 +418,13 @@ private struct SourceAppsField: View {
         .lineLimit(1)
     }
 
-    private struct AppChoice {
-        let bundleID: String
-        let name: String
-        let icon: NSImage
-    }
-
-    private var runningAppChoices: [AppChoice] {
-        NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
-            .compactMap { app -> AppChoice? in
-                guard let bundleID = app.bundleIdentifier,
-                      bundleID != AppIdentity.bundleIdentifier,
-                      !bundleIDs.contains(bundleID) else {
-                    return nil
-                }
-                return AppChoice(bundleID: bundleID, name: app.localizedName ?? bundleID, icon: LinkAppInfo.icon(bundleID: bundleID))
+    private var runningAppChoices: [LinkAppInfo] {
+        var seen = Set((bundleIDs + [AppIdentity.bundleIdentifier]).map { $0.lowercased() })
+        return NSWorkspace.shared.runningApplications
+            .compactMap { app -> LinkAppInfo? in
+                guard app.activationPolicy == .regular, let id = app.bundleIdentifier,
+                      seen.insert(id.lowercased()).inserted else { return nil }
+                return LinkAppInfo(bundleID: id, name: app.localizedName ?? id, icon: app.icon ?? NSWorkspace.shared.icon(for: .application))
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -493,8 +437,8 @@ private struct SourceAppsField: View {
         panel.prompt = "Choose"
         guard panel.runModal() == .OK,
               let bundleID = panel.url.flatMap({ Bundle(url: $0)?.bundleIdentifier }),
-              bundleID != AppIdentity.bundleIdentifier,
-              !bundleIDs.contains(bundleID) else {
+              bundleID.caseInsensitiveCompare(AppIdentity.bundleIdentifier) != .orderedSame,
+              !bundleIDs.contains(where: { $0.caseInsensitiveCompare(bundleID) == .orderedSame }) else {
             return
         }
         bundleIDs.append(bundleID)
@@ -503,8 +447,8 @@ private struct SourceAppsField: View {
 
 private struct RuleRow: View {
     @Binding var rule: LinkRoutingRule
-    let browsers: [LinkRoutingBrowser]
-    let profileOptions: (String) -> [ProfileOption]
+    let browsers: [LinkAppInfo]
+    let profileOptions: (String) -> [LinkProfileOption]
     let moveUp: () -> Void
     let moveDown: () -> Void
     let delete: () -> Void

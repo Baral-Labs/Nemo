@@ -51,6 +51,15 @@ import Testing
         )
     }
 
+    @Test func onlyExplicitWindowsAreSafeBeforeDiscovery() {
+        let titles = ["Start Page", "Work — Mail"]
+        #expect(SafariProfileMatcher.bestMatchingWindowIndex(titles: titles, profile: "Work") == 1)
+        #expect(SafariProfileMatcher.bestMatchingWindowIndex(titles: titles, profile: "Home", defaultProfile: "Home") == nil)
+        #expect(SafariProfileMatcher.bestMatchingWindowIndex(
+            titles: titles, profile: "Home", defaultProfile: "Home", knownProfiles: ["Work", "Home"]
+        ) == 0)
+    }
+
     @Test func matchesDirectFileMenuProfileItems() {
         let candidates: [SafariProfileMatcher.MenuCandidate] = [
             .init(title: "New Personal Window", isInNewWindowSubmenu: false),

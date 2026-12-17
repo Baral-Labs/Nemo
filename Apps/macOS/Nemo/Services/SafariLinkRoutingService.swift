@@ -34,49 +34,40 @@ final class SafariLinkRoutingService {
         }
     }
 
-    private let axQueue = DispatchQueue(label: "com.baral-labs.nemo.safari-ax", qos: .userInitiated)
+    private let driver = SafariAXDriver()
 
     private init() {}
 
-    /// Runs a blocking AX operation on a dedicated serial queue rather than Swift's cooperative pool.
-    private func runAX<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { continuation in
-            axQueue.async {
-                continuation.resume(returning: work())
-            }
-        }
+    private var runningSafari: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: LinkRoutingBrowser.safariBundleID)
+            .first { !$0.isTerminated }
     }
 
     /// Discovers Safari profiles from Safari's File menu. When `launchIfNeeded` is `false` and
     /// Safari is not currently running, returns `nil` without launching Safari.
-    func detectSafariProfiles(launchIfNeeded: Bool = true) async throws -> [String]? {
-        guard let safariURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari") else {
-            throw RoutingError.safariNotInstalled
-        }
+    func detectSafariProfiles(launchIfNeeded: Bool) async throws -> [String]? {
         let safariApp: NSRunningApplication
-        let wasAlreadyRunning: Bool
-        if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
-            .first(where: { !$0.isTerminated }) {
+        let requiredDefaultConfirmations: Int
+        if let existing = runningSafari {
             safariApp = existing
-            wasAlreadyRunning = true
-        } else if launchIfNeeded {
-            safariApp = try await ensureSafariRunning(at: safariURL, activates: false)
-            wasAlreadyRunning = false
+            requiredDefaultConfirmations = 2
         } else {
-            return nil
+            guard launchIfNeeded else { return nil }
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: LinkRoutingBrowser.safariBundleID) else {
+                throw RoutingError.safariNotInstalled
+            }
+            safariApp = try await launchSafari(at: url, activates: false)
+            // Safari can briefly report only a default window while starting up.
+            requiredDefaultConfirmations = 6
         }
 
         let pid = safariApp.processIdentifier
         var lastUnavailableReason: String?
         var defaultWindowConfirmations = 0
-        // If Safari just launched, wait a few retries before concluding there are no named profiles.
-        let requiredDefaultConfirmations = wasAlreadyRunning ? 2 : 6
 
         for attempt in 0..<15 {
-            let result = await runAX {
-                SafariAXDriver.discoverProfiles(pid: pid)
-            }
-            switch result {
+            try Task.checkCancellation()
+            switch await driver.discoverProfiles(pid: pid) {
             case .namedProfiles(let profiles):
                 return profiles
             case .defaultWindowOnly:
@@ -84,17 +75,12 @@ final class SafariLinkRoutingService {
                 if defaultWindowConfirmations >= requiredDefaultConfirmations {
                     return [LinkRoutingConfiguration.defaultProfile]
                 }
-                if attempt < 14 {
-                    try? await Task.sleep(for: .milliseconds(150))
-                }
             case .permissionDenied:
                 throw RoutingError.appControlRequired
             case .unavailable(let reason):
                 lastUnavailableReason = reason
-                if attempt < 14 {
-                    try? await Task.sleep(for: .milliseconds(150))
-                }
             }
+            if attempt < 14 { try await Task.sleep(for: .milliseconds(150)) }
         }
         if defaultWindowConfirmations > 0 {
             return [LinkRoutingConfiguration.defaultProfile]
@@ -109,24 +95,14 @@ final class SafariLinkRoutingService {
         NSWorkspace.shared.open(AppPermission.automation.settingsURL)
     }
 
-    /// Opens `url` in Safari. A `nil` profile opens it in Safari's current window; a named profile opens a window for it.
-    func open(_ url: URL, profile: String?) async throws {
-        guard let profile else {
-            try await openInSafari(url)
-            return
+    func open(_ url: URL, at safariURL: URL, profile: String, defaultProfile: String) async throws {
+        let safariApp: NSRunningApplication
+        if let existing = runningSafari {
+            safariApp = existing
+        } else {
+            safariApp = try await launchSafari(at: safariURL, activates: true)
         }
-        guard let safariURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: LinkRoutingBrowsers.safariBundleID) else {
-            throw RoutingError.safariNotInstalled
-        }
-
-        let safariApp = try await ensureSafariRunning(at: safariURL, activates: true)
         safariApp.activate()
-
-        // Windows without a profile name belong to Safari's default profile, which is Nemo's default target when that is Safari.
-        let savedDefault = Preferences.safariLinkRouting.defaultTarget
-        let defaultProfile = LinkRoutingBrowsers.kind(forBundleID: savedDefault.browserBundleID) == .safari
-            ? savedDefault.profile ?? LinkRoutingConfiguration.defaultProfile
-            : LinkRoutingConfiguration.defaultProfile
         let pid = safariApp.processIdentifier
 
         let preparation = await prepareProfileWindowWithRetry(
@@ -137,9 +113,9 @@ final class SafariLinkRoutingService {
 
         let preferredWindowTitle: String
         switch preparation {
-        case .reusedExistingWindow(let title):
+        case .reusedExistingWindow(let title, let alreadyFocused):
             preferredWindowTitle = title
-            try? await Task.sleep(for: .milliseconds(80))
+            if !alreadyFocused { try? await Task.sleep(for: .milliseconds(80)) }
         case .triggeredNewWindow(let previousCount, let previousFrontTitle):
             await waitForNewWindow(pid: pid, previousCount: previousCount, previousFrontTitle: previousFrontTitle)
             preferredWindowTitle = ""
@@ -170,19 +146,15 @@ final class SafariLinkRoutingService {
         }
     }
 
-    private func ensureSafariRunning(
+    private func launchSafari(
         at safariURL: URL,
         activates: Bool
     ) async throws -> NSRunningApplication {
-        if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
-            .first(where: { !$0.isTerminated }) {
-            return existing
-        }
         let openConfig = NSWorkspace.OpenConfiguration()
         openConfig.activates = activates
         let launched = try await NSWorkspace.shared.openApplication(at: safariURL, configuration: openConfig)
         for _ in 0..<40 where !launched.isFinishedLaunching {
-            try? await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(100))
         }
         return launched
     }
@@ -192,31 +164,20 @@ final class SafariLinkRoutingService {
         profile: String,
         defaultProfile: String
     ) async -> SafariAXDriver.Result {
-        var lastResult: SafariAXDriver.Result = .failed("Safari's menu bar did not respond.")
         // Safari can take a brief moment after launch before its AX menu bar is populated.
-        for attempt in 0..<15 {
-            let result = await runAX {
-                SafariAXDriver.prepareWindow(pid: pid, profile: profile, defaultProfile: defaultProfile)
-            }
-            switch result {
-            case .reusedExistingWindow, .triggeredNewWindow, .permissionDenied, .profileNotFound:
-                return result
-            case .menuUnavailable(let reason):
-                lastResult = .failed(reason)
-                if attempt < 14 {
-                    try? await Task.sleep(for: .milliseconds(150))
-                }
-            case .failed:
-                return result
-            }
+        var result = await driver.prepareWindow(pid: pid, profile: profile, defaultProfile: defaultProfile)
+        for _ in 0..<14 {
+            guard case .menuUnavailable = result else { break }
+            try? await Task.sleep(for: .milliseconds(150))
+            result = await driver.prepareWindow(pid: pid, profile: profile, defaultProfile: defaultProfile)
         }
-        return lastResult
+        return result
     }
 
     private func waitForNewWindow(pid: pid_t, previousCount: Int, previousFrontTitle: String?) async {
         for _ in 0..<60 {
             try? await Task.sleep(for: .milliseconds(50))
-            let snapshot = await runAX { SafariAXDriver.windowSnapshot(pid: pid) }
+            let snapshot = await driver.windowSnapshot(pid: pid)
             if snapshot.standardCount > previousCount {
                 return
             }
@@ -226,15 +187,6 @@ final class SafariLinkRoutingService {
                 return
             }
         }
-    }
-
-    private func openInSafari(_ url: URL) async throws {
-        guard let safariURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari") else {
-            throw RoutingError.safariNotInstalled
-        }
-        let openConfig = NSWorkspace.OpenConfiguration()
-        openConfig.activates = true
-        try await NSWorkspace.shared.open([url], withApplicationAt: safariURL, configuration: openConfig)
     }
 
     private static let openURLScript = #"""
@@ -294,14 +246,18 @@ final class SafariLinkRoutingService {
 
 /// Runs in-process Accessibility operations against Safari so Nemo uses its own System & App
 /// Protection Override / Accessibility grant directly without relying on System Events UI scripting.
-private enum SafariAXDriver {
+private actor SafariAXDriver {
+    // Blocking Accessibility calls and their state stay on one queue, off the cooperative pool.
+    private let queue = DispatchSerialQueue(label: "com.baral-labs.nemo.safari-ax", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
     struct WindowSnapshot: Sendable {
         let standardCount: Int
         let frontTitle: String?
     }
 
     enum Result: Sendable {
-        case reusedExistingWindow(title: String)
+        case reusedExistingWindow(title: String, alreadyFocused: Bool)
         case triggeredNewWindow(previousCount: Int, previousFrontTitle: String?)
         case permissionDenied
         case profileNotFound(available: [String])
@@ -316,7 +272,7 @@ private enum SafariAXDriver {
         case unavailable(String)
     }
 
-    static func windowSnapshot(pid: pid_t) -> WindowSnapshot {
+    func windowSnapshot(pid: pid_t) -> WindowSnapshot {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 2.0)
         let (windows, _) = readWindows(of: app)
@@ -326,40 +282,25 @@ private enum SafariAXDriver {
         )
     }
 
-    static func discoverProfiles(pid: pid_t) -> ProfileDiscoveryResult {
+    func discoverProfiles(pid: pid_t) -> ProfileDiscoveryResult {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 2.0)
-
-        var barRef: CFTypeRef?
-        let barError = AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &barRef)
-        if barError == .apiDisabled {
-            return .permissionDenied
+        do {
+            let menu = try readMenu(of: app)
+            if !menu.names.isEmpty { return .namedProfiles(menu.names) }
+            if menu.candidates.contains(where: \.isDefaultWindow) {
+                return .defaultWindowOnly
+            }
+            return .unavailable("Safari's File menu did not list any profile window items.")
+        } catch {
+            switch error {
+            case .permissionDenied: return .permissionDenied
+            case .unavailable(let reason): return .unavailable(reason)
+            }
         }
-        guard barError == .success,
-              let barRef,
-              CFGetTypeID(barRef) == AXUIElementGetTypeID() else {
-            return .unavailable("Could not read Safari's menu bar (AXError \(barError.rawValue)).")
-        }
-
-        let candidates = collectFileMenuCandidates(from: barRef as! AXUIElement)
-        guard !candidates.isEmpty else {
-            return .unavailable("Safari's File menu has no readable items yet.")
-        }
-        let profiles = SafariProfileMatcher.availableProfiles(in: candidates.map(\.candidate))
-        if !profiles.isEmpty {
-            return .namedProfiles(profiles)
-        }
-        let hasDefaultNewWindow = candidates.contains {
-            !$0.candidate.isInNewWindowSubmenu &&
-                $0.candidate.title.caseInsensitiveCompare("New Window") == .orderedSame
-        }
-        if hasDefaultNewWindow {
-            return .defaultWindowOnly
-        }
-        return .unavailable("Safari's File menu did not list any profile window items.")
     }
 
-    static func prepareWindow(pid: pid_t, profile: String, defaultProfile: String) -> Result {
+    func prepareWindow(pid: pid_t, profile: String, defaultProfile: String) -> Result {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 2.0)
 
@@ -370,47 +311,38 @@ private enum SafariAXDriver {
         let standardWindows = windows.filter(isStandardWindow)
         let windowTitles = standardWindows.map { string($0, kAXTitleAttribute) }
 
-        // Read Safari's File menu up front so we know the full set of named profiles when matching
-        // unprefixed default-profile windows, and have the menu items ready if we need a new window.
-        var barRef: CFTypeRef?
-        let barError = AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &barRef)
-        if barError == .apiDisabled {
-            return .permissionDenied
-        }
-        let candidates: [MenuEntry]
-        if barError == .success, let barRef, CFGetTypeID(barRef) == AXUIElementGetTypeID() {
-            candidates = collectFileMenuCandidates(from: barRef as! AXUIElement)
-        } else {
-            candidates = []
-        }
-        let knownProfiles = SafariProfileMatcher.availableProfiles(in: candidates.map(\.candidate))
-
-        // 1. Reuse an already-open Safari window for the requested profile.
-        if let matchIndex = SafariProfileMatcher.bestMatchingWindowIndex(
-            titles: windowTitles,
-            profile: profile,
-            defaultProfile: defaultProfile,
-            knownProfiles: knownProfiles
-        ) {
-            let window = standardWindows[matchIndex]
-            let title = windowTitles[matchIndex]
+        func reuseWindow(knownProfiles: [String]) -> Result? {
+            guard let index = SafariProfileMatcher.bestMatchingWindowIndex(
+                titles: windowTitles, profile: profile, defaultProfile: defaultProfile, knownProfiles: knownProfiles
+            ) else { return nil }
+            let window = standardWindows[index]
+            let focused = element(app, kAXFocusedWindowAttribute).map { CFEqual($0, window) } ?? false
             AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
             AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, window)
-            return .reusedExistingWindow(title: title)
+            return .reusedExistingWindow(title: windowTitles[index], alreadyFocused: focused)
         }
 
-        // 2. Otherwise open a new window in that profile from Safari's File menu.
-        guard barError == .success else {
-            return .menuUnavailable("Could not read Safari's menu bar (AXError \(barError.rawValue)).")
+        // Explicit matches need no menu scan. A renamed profile can keep the same AX window,
+        // so only infer an unprefixed default window from the current menu.
+        if let result = reuseWindow(knownProfiles: []) { return result }
+
+        let menu: ProfileMenu
+        do {
+            menu = try readMenu(of: app)
+        } catch {
+            switch error {
+            case .permissionDenied: return .permissionDenied
+            case .unavailable(let reason): return .menuUnavailable(reason)
+            }
         }
-        guard !candidates.isEmpty else {
-            return .menuUnavailable("Safari's File menu has no readable items yet.")
+        if !menu.names.isEmpty, let result = reuseWindow(knownProfiles: menu.names) {
+            return result
         }
 
         let match = SafariProfileMatcher.matchMenuItem(
-            in: candidates.map(\.candidate),
+            in: menu.candidates,
             profile: profile,
             defaultProfile: defaultProfile
         )
@@ -420,7 +352,7 @@ private enum SafariAXDriver {
         case .matched(let index):
             let previousCount = standardWindows.count
             let previousFrontTitle = frontWindowTitle(of: app)
-            let target = candidates[index]
+            let target = menu.entries[index]
             let pressError = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
             if pressError == .apiDisabled {
                 return .permissionDenied
@@ -437,7 +369,32 @@ private enum SafariAXDriver {
         let element: AXUIElement
     }
 
-    private static func collectFileMenuCandidates(from menuBar: AXUIElement) -> [MenuEntry] {
+    private struct ProfileMenu {
+        let entries: [MenuEntry]
+        let candidates: [SafariProfileMatcher.MenuCandidate]
+        let names: [String]
+    }
+
+    private enum MenuError: Error {
+        case permissionDenied
+        case unavailable(String)
+    }
+
+    private func readMenu(of app: AXUIElement) throws(MenuError) -> ProfileMenu {
+        var bar: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar)
+        if error == .apiDisabled { throw .permissionDenied }
+        guard error == .success, let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+            throw .unavailable("Could not read Safari's menu bar (AXError \(error.rawValue)).")
+        }
+        let entries = collectFileMenuCandidates(from: bar as! AXUIElement)
+        guard !entries.isEmpty else { throw .unavailable("Safari's File menu has no readable items yet.") }
+        let candidates = entries.map(\.candidate)
+        let names = SafariProfileMatcher.availableProfiles(in: candidates)
+        return ProfileMenu(entries: entries, candidates: candidates, names: names)
+    }
+
+    private func collectFileMenuCandidates(from menuBar: AXUIElement) -> [MenuEntry] {
         let topItems = children(menuBar)
         guard !topItems.isEmpty else { return [] }
 
@@ -449,18 +406,15 @@ private enum SafariAXDriver {
         var entries: [MenuEntry] = []
         for item in children(fileMenu) {
             let title = string(item, kAXTitleAttribute)
-            guard !title.isEmpty else { continue }
+            guard title.lowercased().hasPrefix("new ") else { continue }
             if let submenu = firstMenuChild(of: item) {
-                let lower = title.lowercased()
-                if lower == "new window" || lower.hasPrefix("new ") {
-                    for subItem in children(submenu) {
-                        let subTitle = string(subItem, kAXTitleAttribute)
-                        guard !subTitle.isEmpty else { continue }
-                        entries.append(MenuEntry(
-                            candidate: .init(title: subTitle, isInNewWindowSubmenu: true),
-                            element: subItem
-                        ))
-                    }
+                for subItem in children(submenu) {
+                    let subTitle = string(subItem, kAXTitleAttribute)
+                    guard !subTitle.isEmpty else { continue }
+                    entries.append(MenuEntry(
+                        candidate: .init(title: subTitle, isInNewWindowSubmenu: true),
+                        element: subItem
+                    ))
                 }
             } else {
                 entries.append(MenuEntry(
@@ -472,14 +426,14 @@ private enum SafariAXDriver {
         return entries
     }
 
-    private static func readWindows(of app: AXUIElement) -> ([AXUIElement], AXError) {
+    private func readWindows(of app: AXUIElement) -> ([AXUIElement], AXError) {
         var ref: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &ref)
         guard error == .success, let list = ref as? [AXUIElement] else { return ([], error) }
         return (list, .success)
     }
 
-    private static func frontWindowTitle(of app: AXUIElement) -> String? {
+    private func frontWindowTitle(of app: AXUIElement) -> String? {
         if let focused = element(app, kAXFocusedWindowAttribute) {
             let title = string(focused, kAXTitleAttribute)
             if !title.isEmpty { return title }
@@ -488,31 +442,31 @@ private enum SafariAXDriver {
         return windows.first(where: isStandardWindow).map { string($0, kAXTitleAttribute) }
     }
 
-    private static func isStandardWindow(_ window: AXUIElement) -> Bool {
+    private func isStandardWindow(_ window: AXUIElement) -> Bool {
         let subrole = string(window, kAXSubroleAttribute)
         return subrole.isEmpty || subrole == (kAXStandardWindowSubrole as String)
     }
 
-    private static func firstMenuChild(of element: AXUIElement) -> AXUIElement? {
+    private func firstMenuChild(of element: AXUIElement) -> AXUIElement? {
         children(element).first { string($0, kAXRoleAttribute) == (kAXMenuRole as String) }
     }
 
-    private static func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    private func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else { return nil }
         return ref
     }
 
-    private static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    private func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         guard let ref = value(element, attribute), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         return (ref as! AXUIElement)
     }
 
-    private static func children(_ element: AXUIElement) -> [AXUIElement] {
+    private func children(_ element: AXUIElement) -> [AXUIElement] {
         (value(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
     }
 
-    private static func string(_ element: AXUIElement, _ attribute: String) -> String {
+    private func string(_ element: AXUIElement, _ attribute: String) -> String {
         ((value(element, attribute) as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
