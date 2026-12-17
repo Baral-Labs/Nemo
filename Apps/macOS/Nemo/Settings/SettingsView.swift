@@ -44,7 +44,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .files: "File search, excluded folders, terminal and editor."
         case .shell: "Run commands from the launcher without opening a terminal."
         case .web: "Bookmarks, history, search engine, suggestions and web results."
-        case .routing: "Send websites from other apps to the right Safari profile."
+        case .routing: "Send websites from other apps to the right browser and profile."
         case .clipboard: "Clipboard history, hotkey, quick paste, retention and ignored apps."
         case .notes: "Quick Markdown notes in a floating window, searchable from the launcher."
         case .screenshots: "Find screenshots by the text in them. Off until you turn it on."
@@ -120,7 +120,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .shell: ["shell", "command", "terminal", "zsh", "bash", "history", "timeout", ">"]
         case .files: ["finder", "terminal", "editor", "excluded", "content", "spotlight", "iterm", "ghostty", "warp"]
         case .web: ["bookmarks", "history", "tabs", "safari", "chrome", "search engine", "google", "suggestions", "bang", "brave", "kagi", "searxng", "api key"]
-        case .routing: ["browser", "safari", "profile", "route", "link", "website", "domain", "default browser", "air traffic"]
+        case .routing: ["browser", "safari", "chrome", "brave", "helium", "dia", "arc", "profile", "route", "link", "website", "domain", "default browser", "air traffic"]
         case .clipboard: ["history", "paste", "hotkey", "quick paste", "⌘1", "retention", "ignored", "password"]
         case .notes: ["note", "notes", "markdown", "nn", "memo", "write", "floating", "scratch"]
         case .screenshots: ["screenshot", "ocr", "text", "image", "ss", "vision", "index", "screen capture", "folder", "privacy"]

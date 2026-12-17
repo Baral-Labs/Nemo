@@ -10,24 +10,62 @@ public enum LinkBrowserKind: Sendable, Equatable {
     case other
 }
 
+/// A browser offered as a link target.
+public struct LinkRoutingBrowser: Equatable, Identifiable, Sendable {
+    public let bundleID: String
+    public let name: String
+    public let kind: LinkBrowserKind
+
+    public var id: String { bundleID }
+
+    public init(bundleID: String, name: String, kind: LinkBrowserKind) {
+        self.bundleID = bundleID
+        self.name = name
+        self.kind = kind
+    }
+}
+
 /// Bundle identifiers Nemo knows about for link routing.
 public enum LinkRoutingBrowsers {
     public static let safariBundleID = "com.apple.Safari"
 
-    private static let chromiumBundleIDs: Set<String> = [
-        "com.brave.browser",
-        "net.imput.helium",
-        "com.google.chrome",
-        "com.microsoft.edgemac",
-        "com.vivaldi.vivaldi",
-        "org.chromium.chromium",
+    /// Browsers offered as link targets, in menu order. Other apps can still be chosen per rule.
+    public static let supported: [LinkRoutingBrowser] = [
+        LinkRoutingBrowser(bundleID: safariBundleID, name: "Safari", kind: .safari),
+        LinkRoutingBrowser(bundleID: "com.google.Chrome", name: "Google Chrome", kind: .chromium),
+        LinkRoutingBrowser(bundleID: "com.brave.Browser", name: "Brave", kind: .chromium),
+        LinkRoutingBrowser(bundleID: "net.imput.helium", name: "Helium", kind: .chromium),
+        LinkRoutingBrowser(bundleID: "com.microsoft.edgemac", name: "Microsoft Edge", kind: .chromium),
+        LinkRoutingBrowser(bundleID: "com.vivaldi.Vivaldi", name: "Vivaldi", kind: .chromium),
+        LinkRoutingBrowser(bundleID: "org.chromium.Chromium", name: "Chromium", kind: .chromium),
+        LinkRoutingBrowser(bundleID: "company.thebrowser.Browser", name: "Arc", kind: .other),
+        LinkRoutingBrowser(bundleID: "company.thebrowser.dia", name: "Dia", kind: .other),
     ]
 
     public static func kind(forBundleID bundleID: String) -> LinkBrowserKind {
-        let normalized = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized == safariBundleID.lowercased() { return .safari }
-        if chromiumBundleIDs.contains(normalized) { return .chromium }
-        return .other
+        supportedBrowser(forBundleID: bundleID)?.kind ?? .other
+    }
+
+    /// The display name for a supported browser, or `nil` for other apps.
+    public static func name(forBundleID bundleID: String) -> String? {
+        supportedBrowser(forBundleID: bundleID)?.name
+    }
+
+    /// The data folder definition for a Chromium-family browser, used to list its profiles.
+    public static func chromiumDefinition(forBundleID bundleID: String) -> BrowserDefinition? {
+        let normalized = normalizedBundleID(bundleID)
+        return BrowserDefinition.all.first {
+            $0.engine == .chromium && normalizedBundleID($0.bundleIdentifier) == normalized
+        }
+    }
+
+    private static func supportedBrowser(forBundleID bundleID: String) -> LinkRoutingBrowser? {
+        let normalized = normalizedBundleID(bundleID)
+        return supported.first { normalizedBundleID($0.bundleID) == normalized }
+    }
+
+    private static func normalizedBundleID(_ bundleID: String) -> String {
+        bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 }
 

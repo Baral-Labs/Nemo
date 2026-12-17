@@ -1,8 +1,9 @@
 import AppKit
 import ApplicationServices
 import NemoCore
-import OSLog
 
+/// Drives Safari for link routing: named profile windows, profile discovery and Safari permissions.
+/// `LinkRouter` decides when a link goes to Safari.
 @MainActor
 final class SafariLinkRoutingService {
     static let shared = SafariLinkRoutingService()
@@ -33,15 +34,7 @@ final class SafariLinkRoutingService {
         }
     }
 
-    var openRoutingSettings: (() -> Void)?
-    private(set) var lastError: String? {
-        didSet { NotificationCenter.default.post(name: .safariLinkRoutingStatusChanged, object: nil) }
-    }
-
-    private let logger = Logger(subsystem: AppIdentity.bundleIdentifier, category: "SafariLinkRouting")
     private let axQueue = DispatchQueue(label: "com.baral-labs.nemo.safari-ax", qos: .userInitiated)
-    private var queue: [URL] = []
-    private var isDraining = false
 
     private init() {}
 
@@ -51,25 +44,6 @@ final class SafariLinkRoutingService {
             axQueue.async {
                 continuation.resume(returning: work())
             }
-        }
-    }
-
-    var isDefaultBrowser: Bool {
-        guard let url = URL(string: "https://example.com"),
-              let appURL = NSWorkspace.shared.urlForApplication(toOpen: url),
-              let bundleIdentifier = Bundle(url: appURL)?.bundleIdentifier else {
-            return false
-        }
-        return bundleIdentifier == AppIdentity.bundleIdentifier
-    }
-
-    static var defaultBrowserSettingsURL: URL {
-        URL(string: "x-apple.systempreferences:com.apple.preference.desktop")!
-    }
-
-    func openDefaultBrowserSettings() {
-        if !NSWorkspace.shared.open(Self.defaultBrowserSettingsURL) {
-            logger.error("Could not open Default Web Browser settings")
         }
     }
 
@@ -135,47 +109,24 @@ final class SafariLinkRoutingService {
         NSWorkspace.shared.open(AppPermission.automation.settingsURL)
     }
 
-    func handle(_ url: URL) {
-        queue.append(url)
-        guard !isDraining else { return }
-        isDraining = true
-        Task { [weak self] in
-            await self?.drain()
-        }
-    }
-
-    private func drain() async {
-        while !queue.isEmpty {
-            let url = queue.removeFirst()
-            do {
-                try await open(url)
-                lastError = nil
-            } catch {
-                let message = error.localizedDescription
-                lastError = message
-                logger.error("Could not route \(url.absoluteString, privacy: .private(mask: .hash)): \(message, privacy: .public)")
-                HUD.show(message, symbol: "exclamationmark.triangle.fill", duration: 5)
-                openRoutingSettings?()
-            }
-        }
-        isDraining = false
-    }
-
-    private func open(_ url: URL) async throws {
-        let configuration = Preferences.safariLinkRouting
-        guard configuration.enabled else {
+    /// Opens `url` in Safari. A `nil` profile opens it in Safari's current window; a named profile opens a window for it.
+    func open(_ url: URL, profile: String?) async throws {
+        guard let profile else {
             try await openInSafari(url)
             return
         }
-        guard let safariURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari") else {
+        guard let safariURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: LinkRoutingBrowsers.safariBundleID) else {
             throw RoutingError.safariNotInstalled
         }
 
         let safariApp = try await ensureSafariRunning(at: safariURL, activates: true)
         safariApp.activate()
 
-        let profile = configuration.target(for: url).profile ?? LinkRoutingConfiguration.defaultProfile
-        let defaultProfile = configuration.defaultTarget.profile ?? LinkRoutingConfiguration.defaultProfile
+        // Windows without a profile name belong to Safari's default profile, which is Nemo's default target when that is Safari.
+        let savedDefault = Preferences.safariLinkRouting.defaultTarget
+        let defaultProfile = LinkRoutingBrowsers.kind(forBundleID: savedDefault.browserBundleID) == .safari
+            ? savedDefault.profile ?? LinkRoutingConfiguration.defaultProfile
+            : LinkRoutingConfiguration.defaultProfile
         let pid = safariApp.processIdentifier
 
         let preparation = await prepareProfileWindowWithRetry(
@@ -339,10 +290,6 @@ final class SafariLinkRoutingService {
         end tell
     end run
     """#
-}
-
-extension Notification.Name {
-    static let safariLinkRoutingStatusChanged = Notification.Name("com.baral-labs.nemo.safariLinkRoutingStatusChanged")
 }
 
 /// Runs in-process Accessibility operations against Safari so Nemo uses its own System & App
