@@ -139,16 +139,16 @@ enum Preferences {
         )
     }
 
-    static var safariLinkRouting: SafariLinkRoutingConfiguration {
+    static var safariLinkRouting: LinkRoutingConfiguration {
         get {
             guard let data = UserDefaults.standard.data(forKey: Key.safariLinkRouting) else {
-                return SafariLinkRoutingConfiguration()
+                return LinkRoutingConfiguration()
             }
             do {
-                return try JSONDecoder().decode(SafariLinkRoutingConfiguration.self, from: data)
+                return try JSONDecoder().decode(LinkRoutingConfiguration.self, from: data)
             } catch {
-                logger.error("Could not decode Safari link-routing settings: \(error.localizedDescription, privacy: .public)")
-                return SafariLinkRoutingConfiguration()
+                logger.error("Could not decode link-routing settings: \(error.localizedDescription, privacy: .public)")
+                return LinkRoutingConfiguration()
             }
         }
         set {

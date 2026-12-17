@@ -43,7 +43,7 @@ struct LinkRoutingSettingsView: View {
                 Toggle("Route links to Safari profiles", isOn: $configuration.enabled)
                 LabeledContent("Default profile") {
                     ProfileField(
-                        selection: $configuration.defaultProfile,
+                        selection: defaultProfileBinding,
                         profiles: safariProfiles
                     )
                 }
@@ -85,12 +85,13 @@ struct LinkRoutingSettingsView: View {
                     )
                 }
                 Button("Add Rule", systemImage: "plus") {
+                    let defaultProfile = configuration.defaultTarget.profile ?? LinkRoutingConfiguration.defaultProfile
                     configuration.rules.append(
-                        SafariLinkRoutingRule(
+                        LinkRoutingRule(
                             website: "example.com",
-                            profile: safariProfiles.contains(configuration.defaultProfile)
-                                ? configuration.defaultProfile
-                                : safariProfiles.first ?? configuration.defaultProfile
+                            target: .safari(profile: safariProfiles.contains(defaultProfile)
+                                ? defaultProfile
+                                : safariProfiles.first ?? defaultProfile)
                         )
                     )
                 }
@@ -105,7 +106,7 @@ struct LinkRoutingSettingsView: View {
                     TextField("https://example.com/page", text: $testURL)
                         .textFieldStyle(.roundedBorder)
                     if let url = testURLValue {
-                        Text(configuration.profile(for: url))
+                        Text(configuration.target(for: url).profile ?? LinkRoutingConfiguration.defaultProfile)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(.blue.opacity(0.12), in: Capsule())
@@ -155,6 +156,13 @@ struct LinkRoutingSettingsView: View {
         }
     }
 
+    private var defaultProfileBinding: Binding<String> {
+        Binding(
+            get: { configuration.defaultTarget.profile ?? "" },
+            set: { configuration.defaultTarget = .safari(profile: $0) }
+        )
+    }
+
     private var testURLValue: URL? {
         var value = testURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
@@ -185,13 +193,14 @@ struct LinkRoutingSettingsView: View {
                 return
             }
             safariProfiles = profiles
-            if let defaultProfile = canonicalProfile(for: configuration.defaultProfile, in: profiles)
+            if let defaultProfile = canonicalProfile(for: configuration.defaultTarget.profile ?? "", in: profiles)
                 ?? profiles.first {
-                configuration.defaultProfile = defaultProfile
+                configuration.defaultTarget = .safari(profile: defaultProfile)
                 for index in configuration.rules.indices {
-                    configuration.rules[index].profile =
-                        canonicalProfile(for: configuration.rules[index].profile, in: profiles)
-                        ?? defaultProfile
+                    let ruleProfile = configuration.rules[index].target.profile ?? ""
+                    configuration.rules[index].target = .safari(
+                        profile: canonicalProfile(for: ruleProfile, in: profiles) ?? defaultProfile
+                    )
                 }
             }
             profileDiscoveryMessage = profiles.isEmpty
@@ -244,11 +253,18 @@ private struct LinkRoutingAppControlRow: View {
 }
 
 private struct RuleRow: View {
-    @Binding var rule: SafariLinkRoutingRule
+    @Binding var rule: LinkRoutingRule
     let profiles: [String]
     let moveUp: () -> Void
     let moveDown: () -> Void
     let delete: () -> Void
+
+    private var profileBinding: Binding<String> {
+        Binding(
+            get: { rule.target.profile ?? "" },
+            set: { rule.target = .safari(profile: $0) }
+        )
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -258,7 +274,7 @@ private struct RuleRow: View {
             VStack(spacing: 5) {
                 TextField("Website", text: $rule.website, prompt: Text("example.com"))
                     .textFieldStyle(.roundedBorder)
-                ProfileField(selection: $rule.profile, profiles: profiles)
+                ProfileField(selection: profileBinding, profiles: profiles)
             }
             HStack(spacing: 4) {
                 Button("", systemImage: "chevron.up", action: moveUp)

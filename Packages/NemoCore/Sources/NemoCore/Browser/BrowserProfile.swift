@@ -57,6 +57,59 @@ public struct BrowserProfile: Sendable, Hashable, Identifiable {
     }
 }
 
+/// A Chromium-family profile listed in the browser's `Local State` file.
+public struct ChromiumProfileInfo: Sendable, Hashable, Identifiable {
+    /// Directory name (`Default`, `Profile 1`), which is what Chromium's `--profile-directory` flag takes.
+    public let directory: String
+    /// Name shown in the browser, or the directory name when the profile has none.
+    public let displayName: String
+
+    public var id: String { directory }
+
+    public init(directory: String, displayName: String) {
+        self.directory = directory
+        self.displayName = displayName
+    }
+}
+
+public enum ChromiumLocalState {
+    /// Profiles from `Local State` (`profile.info_cache`), with `Default` first.
+    public static func profiles(in data: Data) -> [ChromiumProfileInfo] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cache = (json["profile"] as? [String: Any])?["info_cache"] as? [String: Any] else {
+            return []
+        }
+        var names: [String: String] = [:]
+        for (id, info) in cache {
+            let name = ((info as? [String: Any])?["name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+            names[id] = name.isEmpty ? id : name
+        }
+        return sortedDirectories(names.keys).map {
+            ChromiumProfileInfo(directory: $0, displayName: names[$0] ?? $0)
+        }
+    }
+
+    /// Profiles in the browser data folder at `root`, which contains `Local State`.
+    public static func profiles(root: URL) -> [ChromiumProfileInfo] {
+        guard let data = try? Data(contentsOf: root.appending(path: "Local State")) else { return [] }
+        return profiles(in: data)
+    }
+
+    /// Profiles for a Chromium-family browser under `home`. Other engines return an empty list.
+    public static func profiles(for browser: BrowserDefinition, home: URL = URL.homeDirectory) -> [ChromiumProfileInfo] {
+        guard browser.engine == .chromium else { return [] }
+        return profiles(root: home.appending(path: browser.dataPath))
+    }
+
+    static func sortedDirectories<S: Sequence>(_ ids: S) -> [String] where S.Element == String {
+        ids.sorted { lhs, rhs in
+            if lhs == "Default" { return rhs != "Default" }
+            if rhs == "Default" { return false }
+            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }
+    }
+}
+
 public enum BrowserProfiles {
     /// Profiles with history or bookmarks under `home`.
     public static func discover(
@@ -84,24 +137,13 @@ public enum BrowserProfiles {
     }
 
     private static func chromiumProfiles(_ browser: BrowserDefinition, root: URL, fileManager: FileManager) -> [BrowserProfile] {
-        var names: [String: String] = [:]
-        if let data = try? Data(contentsOf: root.appending(path: "Local State")),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let cache = (json["profile"] as? [String: Any])?["info_cache"] as? [String: Any] {
-            for (id, info) in cache {
-                names[id] = ((info as? [String: Any])?["name"] as? String)?.trimmingCharacters(in: .whitespaces)
-            }
-        }
+        let names = Dictionary(ChromiumLocalState.profiles(root: root).map { ($0.directory, $0.displayName) },
+                               uniquingKeysWith: { first, _ in first })
         var ids = Set(names.keys)
         ids.insert("Default")
-        return ids.sorted { lhs, rhs in
-            if lhs == "Default" { return rhs != "Default" }
-            if rhs == "Default" { return false }
-            return lhs.localizedStandardCompare(rhs) == .orderedAscending
-        }.compactMap { id in
+        return ChromiumLocalState.sortedDirectories(ids).compactMap { id in
             let dir = root.appending(path: id)
-            let name = names[id].flatMap { $0.isEmpty ? nil : $0 } ?? id
-            return profile(browser, id: id, name: name, history: dir.appending(path: "History"),
+            return profile(browser, id: id, name: names[id] ?? id, history: dir.appending(path: "History"),
                            bookmarks: dir.appending(path: "Bookmarks"), fileManager: fileManager)
         }
     }

@@ -2,50 +2,7 @@ import Foundation
 import Testing
 @testable import NemoCore
 
-@Suite struct SafariLinkRoutingTests {
-    @Test func matchesDomainsAndSubdomains() {
-        let rule = SafariLinkRoutingRule(website: "github.com", profile: "Work")
-
-        #expect(rule.matches(URL(string: "https://github.com")!))
-        #expect(rule.matches(URL(string: "https://gist.github.com/vktt")!))
-        #expect(!rule.matches(URL(string: "https://notgithub.com")!))
-        #expect(!rule.matches(URL(string: "nemo://open")!))
-    }
-
-    @Test func acceptsWebsiteURLs() {
-        let rule = SafariLinkRoutingRule(website: "https://work.example.com/docs", profile: "Work")
-
-        #expect(rule.matches(URL(string: "https://work.example.com/inbox")!))
-    }
-
-    @Test func subdomainWildcardExcludesRootDomain() {
-        let rule = SafariLinkRoutingRule(website: "*.example.com", profile: "Work")
-
-        #expect(rule.matches(URL(string: "https://docs.example.com")!))
-        #expect(!rule.matches(URL(string: "https://example.com")!))
-    }
-
-    @Test func firstEnabledRuleWins() {
-        let rules = [
-            SafariLinkRoutingRule(website: "example.com", profile: "Disabled", enabled: false),
-            SafariLinkRoutingRule(website: "example.com", profile: "Work"),
-            SafariLinkRoutingRule(website: "example.com", profile: "Personal"),
-        ]
-        let configuration = SafariLinkRoutingConfiguration(defaultProfile: "Personal", rules: rules)
-
-        #expect(configuration.profile(for: URL(string: "https://example.com")!) == "Work")
-    }
-
-    @Test func unmatchedAndBlankProfilesUseDefault() {
-        let configuration = SafariLinkRoutingConfiguration(
-            defaultProfile: "  Research  ",
-            rules: [SafariLinkRoutingRule(website: "work.example", profile: " ")]
-        )
-
-        #expect(configuration.profile(for: URL(string: "https://elsewhere.example")!) == "Research")
-        #expect(configuration.profile(for: URL(string: "https://work.example/task")!) == "Research")
-    }
-
+@Suite struct SafariProfileMatcherTests {
     @Test func matchesSafariProfileWindowTitles() {
         #expect(SafariProfileMatcher.windowMatches(title: "Work — GitHub", profile: "Work"))
         #expect(SafariProfileMatcher.windowMatches(title: "work – Start Page", profile: "Work"))

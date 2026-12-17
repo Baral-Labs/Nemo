@@ -108,7 +108,7 @@ final class SafariLinkRoutingService {
             case .defaultWindowOnly:
                 defaultWindowConfirmations += 1
                 if defaultWindowConfirmations >= requiredDefaultConfirmations {
-                    return [SafariLinkRoutingConfiguration.defaultProfile]
+                    return [LinkRoutingConfiguration.defaultProfile]
                 }
                 if attempt < 14 {
                     try? await Task.sleep(for: .milliseconds(150))
@@ -123,7 +123,7 @@ final class SafariLinkRoutingService {
             }
         }
         if defaultWindowConfirmations > 0 {
-            return [SafariLinkRoutingConfiguration.defaultProfile]
+            return [LinkRoutingConfiguration.defaultProfile]
         }
         throw RoutingError.scriptFailed(lastUnavailableReason ?? "Safari's profile menu did not respond.")
     }
@@ -174,8 +174,8 @@ final class SafariLinkRoutingService {
         let safariApp = try await ensureSafariRunning(at: safariURL, activates: true)
         safariApp.activate()
 
-        let profile = configuration.profile(for: url)
-        let defaultProfile = configuration.defaultProfile
+        let profile = configuration.target(for: url).profile ?? LinkRoutingConfiguration.defaultProfile
+        let defaultProfile = configuration.defaultTarget.profile ?? LinkRoutingConfiguration.defaultProfile
         let pid = safariApp.processIdentifier
 
         let preparation = await prepareProfileWindowWithRetry(
