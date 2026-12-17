@@ -57,6 +57,86 @@ public struct BrowserProfile: Sendable, Hashable, Identifiable {
     }
 }
 
+/// The saved value is a Chromium directory or a Safari profile name.
+public struct LinkProfileOption: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let displayName: String
+
+    public init(id: String, displayName: String? = nil) {
+        self.id = id
+        self.displayName = displayName ?? id
+    }
+}
+
+enum ChromiumLocalState {
+    /// Profiles from `Local State` (`profile.info_cache`), with `Default` first.
+    static func profiles(in data: Data) -> [LinkProfileOption] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cache = (json["profile"] as? [String: Any])?["info_cache"] as? [String: Any] else {
+            return []
+        }
+        return cache.map { id, info in
+            let name = ((info as? [String: Any])?["name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+            return LinkProfileOption(id: id, displayName: name.isEmpty ? id : name)
+        }.sorted { lhs, rhs in
+            if lhs.id == "Default" { return rhs.id != "Default" }
+            if rhs.id == "Default" { return false }
+            return lhs.id.localizedStandardCompare(rhs.id) == .orderedAscending
+        }
+    }
+
+    static func profiles(at file: URL) -> [LinkProfileOption] {
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        return profiles(in: data)
+    }
+}
+
+/// Only Settings needs profile labels. Keep all file access off the main actor and out of link handling.
+public actor LinkProfileCache {
+    public static let shared = LinkProfileCache()
+
+    private struct Stamp: Equatable {
+        let modified: Date
+        let size: UInt64
+        let inode: UInt64
+
+        init?(_ file: URL) {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  let modified = attributes[.modificationDate] as? Date,
+                  let size = attributes[.size] as? UInt64,
+                  let inode = attributes[.systemFileNumber] as? UInt64 else { return nil }
+            self.modified = modified
+            self.size = size
+            self.inode = inode
+        }
+    }
+
+    private var entries: [String: (stamp: Stamp, profiles: [LinkProfileOption])] = [:]
+    private let home: URL
+    private let read: @Sendable (URL) -> [LinkProfileOption]
+
+    init(home: URL = .homeDirectory, read: @escaping @Sendable (URL) -> [LinkProfileOption] = ChromiumLocalState.profiles(at:)) {
+        self.home = home
+        self.read = read
+    }
+
+    public func profiles() -> [String: [LinkProfileOption]] {
+        for browser in LinkRoutingBrowser.supported {
+            guard let path = browser.dataPath else { continue }
+            let file = home.appending(path: path).appending(path: "Local State")
+            guard let stamp = Stamp(file) else {
+                entries[browser.bundleID] = nil
+                continue
+            }
+            if entries[browser.bundleID]?.stamp == stamp { continue }
+            let profiles = read(file)
+            // A partial write or a temporary read failure should be retried on the next refresh.
+            entries[browser.bundleID] = profiles.isEmpty ? nil : (stamp, profiles)
+        }
+        return entries.mapValues(\.profiles)
+    }
+}
+
 public enum BrowserProfiles {
     /// Profiles with history or bookmarks under `home`.
     public static func discover(
@@ -84,24 +164,13 @@ public enum BrowserProfiles {
     }
 
     private static func chromiumProfiles(_ browser: BrowserDefinition, root: URL, fileManager: FileManager) -> [BrowserProfile] {
-        var names: [String: String] = [:]
-        if let data = try? Data(contentsOf: root.appending(path: "Local State")),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let cache = (json["profile"] as? [String: Any])?["info_cache"] as? [String: Any] {
-            for (id, info) in cache {
-                names[id] = ((info as? [String: Any])?["name"] as? String)?.trimmingCharacters(in: .whitespaces)
-            }
+        var profiles = ChromiumLocalState.profiles(at: root.appending(path: "Local State"))
+        if profiles.first?.id != "Default" {
+            profiles.insert(LinkProfileOption(id: "Default"), at: 0)
         }
-        var ids = Set(names.keys)
-        ids.insert("Default")
-        return ids.sorted { lhs, rhs in
-            if lhs == "Default" { return rhs != "Default" }
-            if rhs == "Default" { return false }
-            return lhs.localizedStandardCompare(rhs) == .orderedAscending
-        }.compactMap { id in
-            let dir = root.appending(path: id)
-            let name = names[id].flatMap { $0.isEmpty ? nil : $0 } ?? id
-            return profile(browser, id: id, name: name, history: dir.appending(path: "History"),
+        return profiles.compactMap { info in
+            let dir = root.appending(path: info.id)
+            return profile(browser, id: info.id, name: info.displayName, history: dir.appending(path: "History"),
                            bookmarks: dir.appending(path: "Bookmarks"), fileManager: fileManager)
         }
     }

@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         TimerScopeProvider(), FocusScopeProvider(),
     ]
     private var registeredItemHotkeys: Set<String> = []
-    private var pendingURLs: [URL] = []
+    private var pendingURLs: [(url: URL, sourceAppBundleID: String?)] = []
     private var isReady = false
     /// Set when this process is a duplicate that only forwards links to the instance already running.
     private var primaryInstance: NSRunningApplication?
@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ScreenshotIndexer.shared.start()
 
         FocusService.shared.openFocusSettings = { [weak self] in self?.showSettings(pane: SettingsPane.focus.rawValue) }
-        SafariLinkRoutingService.shared.openRoutingSettings = { [weak self] in self?.showSettings(pane: SettingsPane.routing.rawValue) }
+        LinkRouter.shared.openRoutingSettings = { [weak self] in self?.showSettings(pane: SettingsPane.routing.rawValue) }
         TimerService.shared.start()
         FocusService.shared.start()
         NextMeetingService.shared.start()
@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         isReady = true
-        pendingURLs.forEach(open)
+        pendingURLs.forEach { open($0.url, sourceAppBundleID: $0.sourceAppBundleID) }
         pendingURLs.removeAll()
     }
 
@@ -153,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         logger.info("Forwarding links to running instance \(primary.processIdentifier)")
         primaryInstance = primary
-        forward(pendingURLs, to: primary)
+        forward(pendingURLs.map(\.url), to: primary)
         pendingURLs.removeAll()
         // Launch URLs normally arrive before didFinishLaunching; the delay covers late ones.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSApp.terminate(nil) }
@@ -188,12 +188,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         if let primaryInstance { return forward(urls, to: primaryInstance) }
-        if isReady { urls.forEach(open) } else { pendingURLs += urls }
+        // The sender is only known while this Apple Event is being handled, so read it before queuing.
+        let sourceAppBundleID = Self.senderBundleID()
+        if isReady {
+            urls.forEach { open($0, sourceAppBundleID: sourceAppBundleID) }
+        } else {
+            pendingURLs += urls.map { (url: $0, sourceAppBundleID: sourceAppBundleID) }
+        }
     }
 
-    private func open(_ url: URL) {
+    /// The bundle ID of the app that sent the current Apple Event, or `nil` when it can't be resolved.
+    private static func senderBundleID() -> String? {
+        guard let pid = NSAppleEventManager.shared().currentAppleEvent?
+            .attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?
+            .int32Value else {
+            return nil
+        }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
+    private func open(_ url: URL, sourceAppBundleID: String?) {
         if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            SafariLinkRoutingService.shared.handle(url)
+            LinkRouter.shared.handle(url, sourceAppBundleID: sourceAppBundleID)
             return
         }
         guard let link = DeepLink(url: url) else {

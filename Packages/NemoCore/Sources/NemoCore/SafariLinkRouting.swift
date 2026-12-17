@@ -1,51 +1,5 @@
 import Foundation
 
-/// One ordered website-to-Safari-profile rule.
-public struct SafariLinkRoutingRule: Codable, Equatable, Identifiable, Sendable {
-    public var id: UUID
-    public var website: String
-    public var profile: String
-    public var enabled: Bool
-
-    public init(id: UUID = UUID(), website: String, profile: String, enabled: Bool = true) {
-        self.id = id
-        self.website = website
-        self.profile = profile
-        self.enabled = enabled
-    }
-
-    public func matches(_ url: URL) -> Bool {
-        guard enabled,
-              let ruleHost = Self.normalizedHost(from: website),
-              let urlHost = url.host(percentEncoded: false)?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
-              ["http", "https"].contains(url.scheme?.lowercased()) else {
-            return false
-        }
-
-        if ruleHost.hasPrefix("*.") {
-            let suffix = String(ruleHost.dropFirst(2))
-            return urlHost.hasSuffix("." + suffix)
-        }
-        return urlHost == ruleHost || urlHost.hasSuffix("." + ruleHost)
-    }
-
-    private static func normalizedHost(from value: String) -> String? {
-        var text = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !text.isEmpty else { return nil }
-
-        if !text.contains("://") {
-            text = "https://" + text
-        }
-        guard let host = URLComponents(string: text)?.host?
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: ".")),
-              !host.isEmpty else {
-            return nil
-        }
-        return host
-    }
-}
-
 /// Pure matching helpers for Safari profile windows and File menu items.
 public enum SafariProfileMatcher {
     /// One candidate menu item inspected from Safari's File menu or its "New Window" submenu.
@@ -56,6 +10,11 @@ public enum SafariProfileMatcher {
         public init(title: String, isInNewWindowSubmenu: Bool) {
             self.title = title
             self.isInNewWindowSubmenu = isInNewWindowSubmenu
+        }
+
+        public var isDefaultWindow: Bool {
+            !isInNewWindowSubmenu && title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("New Window") == .orderedSame
         }
     }
 
@@ -94,7 +53,7 @@ public enum SafariProfileMatcher {
     public static func bestMatchingWindowIndex(
         titles: [String],
         profile: String,
-        defaultProfile: String = SafariLinkRoutingConfiguration.defaultProfile,
+        defaultProfile: String = LinkRoutingConfiguration.defaultProfile,
         knownProfiles: [String] = []
     ) -> Int? {
         if let explicit = titles.firstIndex(where: { windowMatches(title: $0, profile: profile) }) {
@@ -102,11 +61,7 @@ public enum SafariProfileMatcher {
         }
 
         let target = profile.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedDefault = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isDefaultTarget =
-            target.compare(trimmedDefault, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            || target.compare(SafariLinkRoutingConfiguration.defaultProfile, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        guard isDefaultTarget, !knownProfiles.isEmpty else { return nil }
+        guard !knownProfiles.isEmpty, isDefault(target, defaultProfile: defaultProfile) else { return nil }
 
         let otherProfiles = knownProfiles.filter {
             $0.compare(target, options: [.caseInsensitive, .diacriticInsensitive]) != .orderedSame
@@ -145,7 +100,7 @@ public enum SafariProfileMatcher {
     public static func matchMenuItem(
         in candidates: [MenuCandidate],
         profile: String,
-        defaultProfile: String = SafariLinkRoutingConfiguration.defaultProfile
+        defaultProfile: String = LinkRoutingConfiguration.defaultProfile
     ) -> MenuMatch {
         let target = profile.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return .notFound(availableProfiles: availableProfiles(in: candidates)) }
@@ -181,22 +136,19 @@ public enum SafariProfileMatcher {
 
         // 4. Single-profile Safari fallback: when Safari exposes no named profiles at all and the
         // requested profile is the default profile, open a regular "New Window".
-        if available.isEmpty {
-            let trimmedDefault = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isDefaultRequest =
-                target.compare(trimmedDefault, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ||
-                target.compare(SafariLinkRoutingConfiguration.defaultProfile, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            if isDefaultRequest,
-               let idx = candidates.firstIndex(where: {
-                   !$0.isInNewWindowSubmenu &&
-                   $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                       .caseInsensitiveCompare("New Window") == .orderedSame
-               }) {
-                return .matched(index: idx)
-            }
+        if available.isEmpty, isDefault(target, defaultProfile: defaultProfile),
+           let idx = candidates.firstIndex(where: { $0.isDefaultWindow }) {
+            return .matched(index: idx)
         }
 
         return .notFound(availableProfiles: available)
+    }
+
+    private static func isDefault(_ target: String, defaultProfile: String) -> Bool {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let trimmed = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return target.compare(trimmed, options: options) == .orderedSame
+            || target.compare(LinkRoutingConfiguration.defaultProfile, options: options) == .orderedSame
     }
 
     public static func availableProfiles(in candidates: [MenuCandidate]) -> [String] {
@@ -223,31 +175,3 @@ public enum SafariProfileMatcher {
     }
 }
 
-/// Persistable settings for routing web links to named Safari profiles.
-public struct SafariLinkRoutingConfiguration: Codable, Equatable, Sendable {
-    public static let defaultProfile = "Personal"
-
-    public var enabled: Bool
-    public var defaultProfile: String
-    public var rules: [SafariLinkRoutingRule]
-
-    public init(
-        enabled: Bool = false,
-        defaultProfile: String = Self.defaultProfile,
-        rules: [SafariLinkRoutingRule] = []
-    ) {
-        self.enabled = enabled
-        self.defaultProfile = defaultProfile
-        self.rules = rules
-    }
-
-    public func profile(for url: URL) -> String {
-        if let selected = rules.first(where: { $0.matches(url) })?
-            .profile.trimmingCharacters(in: .whitespacesAndNewlines),
-           !selected.isEmpty {
-            return selected
-        }
-        let fallback = defaultProfile.trimmingCharacters(in: .whitespacesAndNewlines)
-        return fallback.isEmpty ? Self.defaultProfile : fallback
-    }
-}
