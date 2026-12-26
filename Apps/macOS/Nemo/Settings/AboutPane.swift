@@ -29,7 +29,10 @@ struct AboutSettingsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
-            Text("by \(AppIdentity.companyName)").font(.callout).foregroundStyle(.secondary)
+            Button("Built by \(AppIdentity.companyName)") { NSWorkspace.shared.open(AppIdentity.nemoPageURL) }
+                .buttonStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 Button("Website") { NSWorkspace.shared.open(AppIdentity.websiteURL) }
                 Button("Acknowledgements…") { showsAcknowledgements = true }

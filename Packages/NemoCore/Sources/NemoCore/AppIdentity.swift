@@ -7,6 +7,7 @@ public enum AppIdentity {
     public static let urlScheme = "nemo"
     public static let companyName = "Baral Labs"
     public static let websiteURL = URL(string: "https://baral-labs.com")!
+    public static let nemoPageURL = URL(string: "https://baral-labs.com/nemo/")!
     public static let repositoryURL = URL(string: "https://github.com/Baral-Labs/Nemo")!
 
     /// The identity the app shipped under before it was renamed to Nemo. Its data is migrated on first
